@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a3a40"/>
+      <stop offset="1" stop-color="#0e0e11"/>
+    </linearGradient>
+    <linearGradient id="bubble" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e4e4ea"/>
+    </linearGradient>
+  </defs>
+  <!-- macOS icons leave a 100 px margin around an 824 px rounded square. -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <path fill="url(#bubble)" d="M 352 292 H 672 A 100 100 0 0 1 772 392 V 572 A 100 100 0 0 1 672 672 H 500 L 382 774 A 14 14 0 0 1 359 763 V 672 H 352 A 100 100 0 0 1 252 572 V 392 A 100 100 0 0 1 352 292 Z"/>
+  <!-- A reply being typed: one full line, then a short one with a cursor. -->
+  <rect x="348" y="394" width="328" height="52" rx="26" fill="#1c1c20"/>
+  <rect x="348" y="514" width="164" height="52" rx="26" fill="#1c1c20"/>
+  <rect x="546" y="494" width="44" height="92" rx="12" fill="#ff7a3d"/>
+</svg>
