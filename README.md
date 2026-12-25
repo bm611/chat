@@ -15,13 +15,28 @@ other.
 | Runs on       | Ollama, on this computer or another                 | A Mac with Apple Silicon, ideally with 16 GB of memory or more                |
 | Install first | [Ollama](https://ollama.com/download)               | [uv](https://docs.astral.sh/uv/)                                              |
 | Set up        | Open Ollama, and leave it running                   | `scripts/setup-images.sh`, once (about 1.1 GB)                                |
-| Get a model   | `ollama pull llama3.2`, or [any other](https://ollama.com/search) | In the app, under **Models**: FLUX.2 Klein (4.6 GB) or Z-Image Turbo (5.9 GB) |
+| Get a model   | In the Ollama app, or with `ollama pull llama3.2` in a terminal | In the app, under **Models**: FLUX.2 Klein (4.6 GB) or Z-Image Turbo (5.9 GB) |
 
-There is no download of the app itself yet, so building it also takes
-[Rust](https://rustup.rs) and, on a Mac, Xcode's command line tools
+## Download
+
+For Macs with Apple Silicon (M1 or later). No terminal needed:
+
+1. Install [Ollama](https://ollama.com/download) and open it. Pick a model there
+   and send it a message, which downloads the model.
+2. Download the `.dmg` file from the
+   [latest release](https://github.com/bm611/chat/releases/latest), open it, and
+   drag **Chat** onto **Applications**.
+3. Open Chat. The first time, macOS says it can't check the app, because it isn't
+   notarized by Apple. Close that message, open **System Settings → Privacy &
+   Security**, scroll down, and click **Open Anyway**.
+   [Apple explains this step](https://support.apple.com/en-us/102445).
+
+Only do this for apps you trust. To check the code yourself, build it as below.
+
+## Build it yourself
+
+This takes [Rust](https://rustup.rs) and, on a Mac, Xcode's command line tools
 (`xcode-select --install`).
-
-## Get started
 
 1. Install [Ollama](https://ollama.com/download), open it, and get a model:
 
@@ -64,9 +79,11 @@ Images are made on a Mac with Apple Silicon, ideally with 16 GB of memory or
 more. They don't need Ollama. To set them up:
 
 1. Install [uv](https://docs.astral.sh/uv/).
-2. In the folder with this code, run:
+2. In a terminal, get this code if you haven't yet, and run the setup:
 
    ```sh
+   git clone https://github.com/bm611/chat.git
+   cd chat
    scripts/setup-images.sh
    ```
 
@@ -126,6 +143,9 @@ clicking one opens its chat. Deleting a chat deletes its images.
 - `src/images.rs`: runs the image worker
 - `worker/`: the image worker, a copy of OpenPixel's with its model catalog
 - `src/store.rs`: chat history on disk
+
+`scripts/release-mac.sh` builds the `.dmg` for a release, with the version in
+`Cargo.toml`.
 
 Run the tests with `cargo test`, and the worker's with
 `python3 -m unittest test_worker` in `worker/`.

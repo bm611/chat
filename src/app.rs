@@ -78,7 +78,7 @@ const OLLAMA_DOWNLOAD: &str = "https://ollama.com/download";
 const PULL_COMMAND: &str = "ollama pull llama3.2";
 const OLLAMA_NEEDED: &str =
     "Chat models run through Ollama, a free app. Install it, open it, then try again.";
-const MODEL_NEEDED: &str = "Ollama is running. Install a first model with this in a terminal:";
+const MODEL_NEEDED: &str = "Download a first model in the Ollama app, or with this in a terminal:";
 /// The app may be installed without its source, so this can't just name a script.
 const IMAGE_SETUP: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#images");
 const IMAGES_NEEDED: &str = "Not set up yet. Making images takes a Mac with Apple Silicon, \
