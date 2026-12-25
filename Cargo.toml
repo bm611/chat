@@ -2,6 +2,9 @@
 name = "chat"
 version = "0.1.0"
 edition = "2024"
+description = "A desktop app for chatting with local Ollama models and making images"
+license = "MIT"
+repository = "https://github.com/bm611/chat"
 
 [dependencies]
 gpui-kit = { version = "1.1.0", features = [
@@ -32,6 +35,8 @@ futures = "0.3"
 dirs = "7.0.0"
 # Local calendar days, to group the history. Already a dependency of gpui-kit.
 jiff = "1.1.1"
+# Thumbnails. Already a dependency of gpui-kit too.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Less debug info keeps dev builds quick to compile and link.
 [profile.dev]

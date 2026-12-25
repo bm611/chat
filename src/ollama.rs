@@ -1,4 +1,4 @@
-//! A small blocking client for the two Ollama endpoints the app needs.
+//! A small blocking client for the three Ollama endpoints the app needs.
 
 use std::{
     io::{BufRead, BufReader},
@@ -39,7 +39,7 @@ pub struct Ollama {
     agent: ureq::Agent,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
 pub struct ModelInfo {
     pub name: String,
     #[serde(default)]
@@ -52,7 +52,7 @@ pub struct ModelInfo {
     pub capabilities: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
 pub struct ModelDetails {
     #[serde(default)]
     pub parameter_size: String,
@@ -60,52 +60,37 @@ pub struct ModelDetails {
     pub quantization_level: String,
 }
 
+/// What Ollama only tells about one model at a time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelFacts {
+    pub parameter_size: String,
+    /// In tokens.
+    pub context_length: Option<u64>,
+}
+
+impl ModelFacts {
+    /// For example `128K`.
+    pub fn context_label(&self) -> Option<String> {
+        self.context_length.map(|tokens| match tokens {
+            0..1024 => tokens.to_string(),
+            _ => format!("{}K", tokens / 1024),
+        })
+    }
+}
+
 impl ModelInfo {
+    pub fn can(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|name| name == capability)
+    }
+
     pub fn can_use_tools(&self) -> bool {
-        self.capabilities.iter().any(|name| name == "tools")
+        self.can("tools")
     }
 
-    /// A one-line summary of the model's metadata for the model picker.
-    pub fn details_line(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if !self.details.parameter_size.trim().is_empty() {
-            parts.push(self.details.parameter_size.trim().to_string());
-        }
-        if !self.details.quantization_level.trim().is_empty() {
-            parts.push(self.details.quantization_level.trim().to_string());
-        }
-        if let Some(size) = self.size_label() {
-            parts.push(size);
-        }
-        if let Some(date) = self.modified_date() {
-            parts.push(format!("Modified {date}"));
-        }
-        (!parts.is_empty()).then(|| parts.join(" · "))
-    }
-
-    fn size_label(&self) -> Option<String> {
-        if self.size == 0 {
-            return None;
-        }
-        const KB: f64 = 1024.0;
-        const MB: f64 = KB * 1024.0;
-        const GB: f64 = MB * 1024.0;
-        let bytes = self.size as f64;
-        let (value, unit) = if bytes >= GB {
-            (bytes / GB, "GB")
-        } else if bytes >= MB {
-            (bytes / MB, "MB")
-        } else {
-            (bytes / KB, "KB")
-        };
-        Some(format!("{value:.1} {unit}"))
-    }
-
-    fn modified_date(&self) -> Option<&str> {
-        let date = self.modified_at.get(..10)?;
-        date.chars()
-            .all(|c| c.is_ascii_digit() || c == '-')
-            .then_some(date)
+    /// The day it was installed or last updated, for example `24 Dec 2026`.
+    pub fn added(&self) -> Option<String> {
+        let date: jiff::civil::Date = self.modified_at.get(..10)?.parse().ok()?;
+        Some(date.strftime("%-d %b %Y").to_string())
     }
 }
 
@@ -177,6 +162,31 @@ impl Ollama {
             .read_json()
             .context("Ollama sent an unexpected model list")?;
         Ok(tags.models)
+    }
+
+    pub fn describe(&self, model: &str) -> Result<ModelFacts> {
+        let mut response = self
+            .agent
+            .post(format!("{}/api/show", self.base_url))
+            .send_json(json!({ "model": model }))
+            .map_err(|err| self.unreachable(err))?;
+        if !response.status().is_success() {
+            bail!("Ollama returned {}", response.status());
+        }
+        let shown: Value = response
+            .body_mut()
+            .read_json()
+            .context("Ollama sent an unexpected model")?;
+        let size = shown["details"]["parameter_size"].as_str();
+        // Its key starts with the name of the model's architecture.
+        let context = shown["model_info"].as_object().and_then(|info| {
+            let mut info = info.iter();
+            info.find(|(key, _)| key.ends_with(".context_length"))
+        });
+        Ok(ModelFacts {
+            parameter_size: size.unwrap_or_default().trim().to_string(),
+            context_length: context.and_then(|(_, length)| length.as_u64()),
+        })
     }
 
     /// Send the conversation and pass each piece of the reply to `on_event`.
@@ -460,13 +470,25 @@ pub mod tests {
         net::{TcpListener, TcpStream},
     };
 
+    const FACTS: (&str, &str) = (
+        "200 OK",
+        r#"{"details":{"parameter_size":"1.7B"},"model_info":{"lfm3.block_count":24,"lfm3.context_length":262144}}"#,
+    );
+
     /// Serve `responses` in order, one per connection, and return the host.
+    /// Asking about a single model always works and doesn't use one up.
     pub fn serve(responses: Vec<(&'static str, &'static str)>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
         std::thread::spawn(move || {
-            for response in responses {
-                respond(accept(&listener).0, response);
+            let mut responses = responses.into_iter().peekable();
+            while responses.peek().is_some() {
+                let (stream, line, _) = accept_line(&listener);
+                if line.starts_with("POST /api/show ") {
+                    respond(stream, FACTS);
+                } else if let Some(response) = responses.next() {
+                    respond(stream, response);
+                }
             }
         });
         host
@@ -474,8 +496,16 @@ pub mod tests {
 
     /// Take the next connection, returning it with the body of its request.
     pub fn accept(listener: &TcpListener) -> (TcpStream, String) {
+        let (stream, _, body) = accept_line(listener);
+        (stream, body)
+    }
+
+    /// The same, with the first line of the request before its body.
+    fn accept_line(listener: &TcpListener) -> (TcpStream, String, String) {
         let (stream, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
         let mut length = 0;
         loop {
             let mut line = String::new();
@@ -489,7 +519,7 @@ pub mod tests {
         }
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
-        (reader.into_inner(), String::from_utf8(body).unwrap())
+        (reader.into_inner(), first, String::from_utf8(body).unwrap())
     }
 
     pub fn respond(mut stream: TcpStream, (status, body): (&str, &str)) {
@@ -552,20 +582,22 @@ pub mod tests {
 
     #[test]
     fn parses_model_details() {
-        let host = serve(vec![(
+        let list = (
             "200 OK",
             r#"{"models":[{"name":"a:latest","size":1073741824,"modified_at":"2025-01-02T03:04:05Z","details":{"parameter_size":"7.6B","quantization_level":"Q4_K_M"}}]}"#,
-        )]);
-        let models = Ollama::new(&host).models().unwrap();
-        assert_eq!(
-            models[0].details_line().as_deref(),
-            Some("7.6B · Q4_K_M · 1.0 GB · Modified 2025-01-02")
         );
-        let bare = ModelInfo {
-            name: "b:7b".into(),
-            ..Default::default()
-        };
-        assert_eq!(bare.details_line(), None);
+        let host = serve(vec![list, list]);
+        let ollama = Ollama::new(&host);
+        let models = ollama.models().unwrap();
+        assert_eq!(models[0].details.parameter_size, "7.6B");
+        assert_eq!(models[0].details.quantization_level, "Q4_K_M");
+        assert_eq!(models[0].added().as_deref(), Some("2 Jan 2025"));
+        assert_eq!(ModelInfo::default().added(), None);
+
+        let facts = ollama.describe("a:latest").unwrap();
+        assert_eq!(facts.parameter_size, "1.7B");
+        assert_eq!(facts.context_label().as_deref(), Some("256K"));
+        assert_eq!(ModelFacts::default().context_label(), None);
     }
 
     #[test]

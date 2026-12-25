@@ -7,9 +7,12 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 const MAX_TITLE_CHARS: usize = 60;
+/// In pixels, enough for a sharp tile in the library.
+const THUMBNAIL_SIZE: u32 = 360;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -184,6 +187,22 @@ pub fn now_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Write a small, square copy of a picture for the library.
+pub fn make_thumbnail(picture: &Path, thumbnail: &Path) -> Result<()> {
+    let image = image::open(picture)?.into_rgb8();
+    let side = image.width().min(image.height());
+    let (x, y) = ((image.width() - side) / 2, (image.height() - side) / 2);
+    let square = image::imageops::crop_imm(&image, x, y, side, side).to_image();
+    let small = image::imageops::thumbnail(&square, THUMBNAIL_SIZE, THUMBNAIL_SIZE);
+
+    fs::create_dir_all(thumbnail.parent().context("no folder for it")?)?;
+    // Under another name until it is whole, as its being there means it is.
+    let draft = thumbnail.with_extension(Timestamp::now().as_nanosecond().to_string());
+    small.save_with_format(&draft, image::ImageFormat::Png)?;
+    fs::rename(&draft, thumbnail)?;
+    Ok(())
 }
 
 fn title_from(message: &str) -> String {
@@ -377,14 +396,28 @@ impl Store {
     pub fn picture_path(&self, picture: &Picture) -> PathBuf {
         // Only ever a file in that folder, whatever a chat's file says.
         let name = Path::new(&picture.file).file_name().unwrap_or_default();
-        self.studio_dir().join("Images").join(name)
+        self.pictures_dir().join(name)
+    }
+
+    pub fn pictures_dir(&self) -> PathBuf {
+        self.studio_dir().join("Images")
+    }
+
+    /// Where a small copy of a picture goes; see [`make_thumbnail`].
+    pub fn thumbnail_path(&self, picture: &Picture) -> PathBuf {
+        let name = Path::new(&picture.file).file_name().unwrap_or_default();
+        self.studio_dir()
+            .join("Cache")
+            .join("Thumbnails")
+            .join(name)
     }
 
     /// Delete a chat's pictures, and the records the worker keeps with them.
     pub fn delete_pictures(&self, conversation: &Conversation) {
         for picture in conversation.pictures() {
             let path = self.picture_path(picture);
-            for path in [path.with_extension("json"), path] {
+            let thumbnail = self.thumbnail_path(picture);
+            for path in [path.with_extension("json"), path, thumbnail] {
                 if let Err(err) = fs::remove_file(&path)
                     && err.kind() != io::ErrorKind::NotFound
                 {
@@ -406,6 +439,19 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnails_are_square_and_small() {
+        let temp = tempfile::tempdir().unwrap();
+        let (picture, thumbnail) = (temp.path().join("a.png"), temp.path().join("b/a.png"));
+        image::RgbImage::new(1024, 768).save(&picture).unwrap();
+        make_thumbnail(&picture, &thumbnail).unwrap();
+        assert_eq!(image::image_dimensions(&thumbnail).unwrap(), (360, 360));
+        assert_eq!(fs::read_dir(temp.path().join("b")).unwrap().count(), 1);
+
+        fs::write(&picture, "not an image").unwrap();
+        assert!(make_thumbnail(&picture, &temp.path().join("c.png")).is_err());
+    }
 
     #[test]
     fn saves_loads_and_deletes() {

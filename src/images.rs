@@ -6,7 +6,7 @@
 
 use std::{
     fs::{self, File},
-    io::{BufRead as _, BufReader, Write as _},
+    io::{BufRead as _, BufReader, ErrorKind, Write as _},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
@@ -31,11 +31,20 @@ static MODELS: LazyLock<Vec<ImageModel>> =
 pub struct ImageModel {
     pub id: String,
     pub name: String,
+    /// Who made it.
+    pub lab: String,
     /// For example `4B · 4-bit · Fast image generation`.
     pub subtitle: String,
+    pub description: String,
+    pub badge: Option<String>,
     pub supports_editing: bool,
     pub size_bytes: u64,
-    default_steps: u32,
+    #[serde(rename = "recommendedMemoryGB")]
+    pub recommended_memory_gb: u64,
+    pub license: String,
+    /// On Hugging Face.
+    pub repo: String,
+    pub default_steps: u32,
     revision: String,
     files: Vec<ModelFile>,
 }
@@ -55,8 +64,32 @@ impl ImageModel {
 
     /// The download, for example `4.6 GB`.
     pub fn size_label(&self) -> String {
-        format!("{:.1} GB", self.size_bytes as f64 / 1e9)
+        bytes_label(self.size_bytes)
     }
+}
+
+/// A size on disk, counted the way Finder and Ollama do.
+pub fn bytes_label(bytes: u64) -> String {
+    match bytes as f64 {
+        bytes if bytes >= 1e9 => format!("{:.1} GB", bytes / 1e9),
+        bytes => format!("{:.0} MB", bytes / 1e6),
+    }
+}
+
+/// How much memory this computer has, where that is known.
+pub fn memory_gb() -> Option<u64> {
+    static MEMORY: LazyLock<Option<u64>> = LazyLock::new(|| {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let output = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        let bytes: u64 = String::from_utf8(output.stdout).ok()?.trim().parse().ok()?;
+        Some(bytes >> 30)
+    });
+    *MEMORY
 }
 
 pub fn models() -> &'static [ImageModel] {
@@ -263,10 +296,14 @@ impl Studio {
         data_dir().join("chat").join("image-runtime")
     }
 
+    fn openpixel_models() -> PathBuf {
+        data_dir().join("OpenPixel").join("Models")
+    }
+
     /// OpenPixel's models if it is there, as they are the same files, or else
     /// a folder of the app's own.
     fn default_models() -> PathBuf {
-        let shared = data_dir().join("OpenPixel").join("Models");
+        let shared = Self::openpixel_models();
         if shared.is_dir() {
             return shared;
         }
@@ -292,6 +329,29 @@ impl Studio {
 
     pub fn models_dir(&self) -> &Path {
         &self.0.models
+    }
+
+    /// Whether the models are OpenPixel's too.
+    pub fn shares_models(&self) -> bool {
+        self.0.models == Self::openpixel_models()
+    }
+
+    /// Whether a download of the model has at least been started.
+    pub fn has_some_of(&self, model: &ImageModel) -> bool {
+        self.0.models.join(&model.id).is_dir()
+    }
+
+    /// Delete a model's files, including those of an unfinished download.
+    pub fn remove(&self, model: &ImageModel) -> Result<()> {
+        // The worker may have the model in memory.
+        self.rest();
+        let dir = self.0.models.join(&model.id);
+        match fs::remove_dir_all(&dir) {
+            Err(err) if err.kind() != ErrorKind::NotFound => {
+                Err(err).with_context(|| format!("could not remove {}", dir.display()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether every file of the model is there, at the size it should be.
@@ -643,6 +703,25 @@ done
         let path = studio.models_dir().join(&MODELS[0].id).join(&file.path);
         File::create(path).unwrap();
         assert!(!studio.is_installed(&MODELS[0]));
+    }
+
+    #[test]
+    fn removes_only_the_model_asked_for() {
+        let temp = tempfile::tempdir().unwrap();
+        let studio = fake_studio(temp.path());
+        install(studio.models_dir(), &MODELS[1]);
+        studio.remove(&MODELS[0]).unwrap();
+        assert!(!studio.has_some_of(&MODELS[0]));
+        assert!(studio.is_installed(&MODELS[1]));
+        // One that is already gone is no error.
+        studio.remove(&MODELS[0]).unwrap();
+        assert!(!studio.shares_models());
+    }
+
+    #[test]
+    fn labels_sizes() {
+        assert_eq!(MODELS[0].size_label(), "4.6 GB");
+        assert_eq!(bytes_label(274_302_450), "274 MB");
     }
 
     #[test]

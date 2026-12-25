@@ -3,19 +3,52 @@
 A small desktop app for chatting with local [Ollama](https://ollama.com) models
 and making images, built with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com).
 
-## Run
+![A chat with a local model](assets/screenshot.png)
 
-Start Ollama with at least one model installed (`ollama pull llama3.2`), then:
+## What you need
 
-```sh
-cargo run --release
-```
+Chat models and image models are set up separately, and each works without the
+other.
 
-`rust-toolchain.toml` pins the Rust version GPUI needs; rustup installs it on
-the first build.
+|               | Chat models                                         | Image models                                                                  |
+| ------------- | --------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Runs on       | Ollama, on this computer or another                 | A Mac with Apple Silicon, ideally with 16 GB of memory or more                |
+| Install first | [Ollama](https://ollama.com/download)               | [uv](https://docs.astral.sh/uv/)                                              |
+| Set up        | Open Ollama, and leave it running                   | `scripts/setup-images.sh`, once (about 1.1 GB)                                |
+| Get a model   | `ollama pull llama3.2`, or [any other](https://ollama.com/search) | In the app, under **Models**: FLUX.2 Klein (4.6 GB) or Z-Image Turbo (5.9 GB) |
+
+There is no download of the app itself yet, so building it also takes
+[Rust](https://rustup.rs) and, on a Mac, Xcode's command line tools
+(`xcode-select --install`).
+
+## Get started
+
+1. Install [Ollama](https://ollama.com/download), open it, and get a model:
+
+   ```sh
+   ollama pull llama3.2
+   ```
+
+2. Get the code and start the app:
+
+   ```sh
+   git clone https://github.com/bm611/chat.git
+   cd chat
+   cargo run --release
+   ```
+
+   `rust-toolchain.toml` pins the Rust version GPUI needs; rustup installs it on
+   the first build.
+
+3. Ask something. Models you pull later show up the next time you open the model
+   picker.
+
+To make images too, follow [Images](#images).
 
 To install it as a Mac app that Spotlight can find, run
 `scripts/install-mac.sh`. Run it again after changing the code.
+
+## Chat
 
 A chat is named after its first message until a reply finishes, when the chat's
 model is asked for a shorter title.
@@ -27,23 +60,33 @@ your Ollama host.
 
 ## Images
 
-On a Mac with Apple Silicon, the model menu can also list image models. Set that
-up once, with [uv](https://docs.astral.sh/uv/) installed:
+Images are made on a Mac with Apple Silicon, ideally with 16 GB of memory or
+more. They don't need Ollama. To set them up:
 
-```sh
-scripts/setup-images.sh
-```
+1. Install [uv](https://docs.astral.sh/uv/).
+2. In the folder with this code, run:
 
-It installs a private Python runtime of about 1.1 GB in
-`~/Library/Application Support/chat/image-runtime`. The models are downloaded
-from Hugging Face when you ask for them in the app: FLUX.2 Klein (4.6 GB) or
-Z-Image Turbo (5.9 GB). If [OpenPixel](https://github.com/bm611/openpixel) has
+   ```sh
+   scripts/setup-images.sh
+   ```
+
+   It installs a private Python runtime of about 1.1 GB in
+   `~/Library/Application Support/chat/image-runtime`.
+3. Reopen the app, open **Models** in the sidebar, and download FLUX.2 Klein
+   (4.6 GB) or Z-Image Turbo (5.9 GB). They come from Hugging Face.
+
+Click the model's name in the prompt box to switch between models, the ones for
+chatting and the ones for images. **Models** shows them in detail, and is where
+image models are removed. If [OpenPixel](https://github.com/bm611/openpixel) has
 been used on the Mac, its models are shared rather than downloaded again.
+
+A shared model that is removed is gone from OpenPixel as well.
 
 Pick an image model and describe a picture. With FLUX.2 Klein, the next prompt
 changes that picture; switch off **Edit last image** to start a new one. The
 image model leaves memory two minutes after its last use, or when a text model
-is asked something. Deleting a chat deletes its images.
+is asked something. **Library** in the sidebar shows the images of every chat, and
+clicking one opens its chat. Deleting a chat deletes its images.
 
 ## Keys
 
@@ -72,6 +115,9 @@ is asked something. Deleting a chat deletes its images.
 
 - `src/app.rs`: the window and its state
 - `src/markdown.rs`: how replies and code blocks are drawn
+- `src/app/picker.rs`, `src/app/models.rs`: the model picker, and the models in
+  detail
+- `src/app/library.rs`: the images of every chat
 - `src/widgets.rs`: the logo, chips and buttons
 - `src/theme.rs`, `assets/theme-*.json`: fonts, and the light and dark colours
   the app switches between with the system
@@ -88,3 +134,8 @@ Run the tests with `cargo test`, and the worker's with
 
 The app bundles Google Sans Flex and Google Sans Code, cut down to fixed
 weights, and Faculty Glyphic for headings. All are under the SIL Open Font License; see `assets/fonts`.
+
+## License
+
+[MIT](LICENSE). The fonts have their own license, as above. Models aren't part
+of the app, and each comes with its own terms.

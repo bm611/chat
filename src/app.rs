@@ -1,6 +1,14 @@
 //! The window: chat history on the left, the open conversation on the right.
 
-use std::{path::PathBuf, time::Duration};
+mod library;
+mod models;
+mod picker;
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::Duration,
+};
 
 use futures::{
     StreamExt as _,
@@ -22,8 +30,6 @@ use gpui_kit::{
         message_scroller::{MessageScroller, MessageScrollerState},
         progress::Progress as ProgressBar,
         scroll::ScrollableElement as _,
-        searchable_list::{SearchableListItem, SearchableVec},
-        select::{Select, SelectEvent, SelectState},
         spinner::Spinner,
         v_flex,
     },
@@ -32,15 +38,16 @@ use gpui_kit::{
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
+use self::library::LibraryItem;
 use crate::{
     KEY_CONTEXT, NewChat, OpenSettings, SearchChats, StopGenerating, ToggleSidebar,
     images::{self, ImageModel, ImageRequest, Job, Progress, STYLES, Shape, Studio, Style},
     markdown,
-    ollama::{ChatEvent, ModelInfo, Ollama},
+    ollama::{ChatEvent, ModelFacts, ModelInfo, Ollama},
     store::{Conversation, Picture, ReplyStats, Role, Search, Store, now_millis},
     theme::{ACTIVE_ROW, BUBBLE, COMPOSER, DISPLAY_FONT, HOVERED_ROW, IDLE},
     web::{self, Exa},
-    widgets::{chip, icon_button, logo, main_button, model_glyph},
+    widgets::{chip, icon_button, logo, main_button},
 };
 
 const CONTENT_WIDTH: Pixels = px(768.);
@@ -66,6 +73,17 @@ const MIN_PROMPT_ROWS: usize = 2;
 const MAX_PROMPT_ROWS: usize = 10;
 /// The shorter side of a picture in a chat.
 const PICTURE_SIZE: f32 = 440.;
+/// Where someone new gets what chatting takes, and a first model.
+const OLLAMA_DOWNLOAD: &str = "https://ollama.com/download";
+const PULL_COMMAND: &str = "ollama pull llama3.2";
+const OLLAMA_NEEDED: &str =
+    "Chat models run through Ollama, a free app. Install it, open it, then try again.";
+const MODEL_NEEDED: &str = "Ollama is running. Install a first model with this in a terminal:";
+/// The app may be installed without its source, so this can't just name a script.
+const IMAGE_SETUP: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#images");
+const IMAGES_NEEDED: &str = "Not set up yet. Making images takes a Mac with Apple Silicon, \
+    ideally with 16 GB of memory or more, and a one-time setup of about 1.1 GB. \
+    Reopen the app afterwards.";
 /// How long an image model stays in memory after its last use.
 const STUDIO_REST: Duration = Duration::from_secs(120);
 
@@ -131,84 +149,24 @@ enum SettingsStatus {
     Failed(SharedString),
 }
 
-/// A model in the picker, showing its metadata beneath its name.
-#[derive(Clone)]
-enum ModelItem {
-    Chat(ModelInfo),
-    Image {
-        key: String,
-        model: &'static ImageModel,
-        installed: bool,
-    },
+/// A model's name as shown. Ollama's default tag says nothing, so it is left
+/// out, and some models are better known by another name.
+fn display_name(name: &str) -> String {
+    let name = name.strip_suffix(":latest").unwrap_or(name);
+    let (model, tag) = name.split_once(':').unwrap_or((name, ""));
+    let known = match model {
+        "lfm3" => "Liquid FM 3",
+        _ => return name.to_string(),
+    };
+    format!("{known} {tag}").trim_end().to_string()
 }
 
-impl ModelItem {
-    fn details(&self) -> Option<String> {
-        match self {
-            Self::Chat(info) => info.details_line(),
-            Self::Image {
-                model, installed, ..
-            } => Some(if *installed {
-                format!("Images · {}", model.subtitle)
-            } else {
-                format!("Images · Not downloaded · {}", model.size_label())
-            }),
-        }
-    }
-}
-
-impl SearchableListItem for ModelItem {
-    type Value = String;
-
-    fn title(&self) -> SharedString {
-        match self {
-            Self::Chat(info) => display_name(&info.name).to_string().into(),
-            Self::Image { model, .. } => model.name.clone().into(),
-        }
-    }
-
-    fn value(&self) -> &String {
-        match self {
-            Self::Chat(info) => &info.name,
-            Self::Image { key, .. } => key,
-        }
-    }
-
-    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        h_flex()
-            .min_w_0()
-            .py(px(3.))
-            .gap(px(10.))
-            .items_center()
-            .child(model_glyph(self.value(), 30.))
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(13.5))
-                            .font_medium()
-                            .child(self.title()),
-                    )
-                    .when_some(self.details(), |this, details| {
-                        this.child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.))
-                                .line_height(px(15.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(details),
-                        )
-                    }),
-            )
-    }
-}
-
-/// A model's name as shown. Ollama's default tag says nothing, so it is left out.
-fn display_name(name: &str) -> &str {
-    name.strip_suffix(":latest").unwrap_or(name)
+/// What is beside the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Chat,
+    Library,
+    Settings,
 }
 
 pub struct ChatApp {
@@ -223,7 +181,10 @@ pub struct ChatApp {
     /// The image models that are ready to use.
     installed: Vec<&'static ImageModel>,
     download: Option<Download>,
-    download_error: Option<SharedString>,
+    /// The model that couldn't be downloaded or removed, and why.
+    download_error: Option<(&'static ImageModel, SharedString)>,
+    /// The model whose files are being deleted.
+    removing: Option<(&'static ImageModel, Task<()>)>,
     shape: Shape,
     style: Option<&'static Style>,
     /// Whether the next prompt changes the chat's latest picture, for models
@@ -234,18 +195,30 @@ pub struct ChatApp {
     /// The open chat, or `None` for a new one that has no messages yet.
     current: Option<String>,
     models: Models,
-    /// The models in the picker, to tell whether a refresh changed anything.
+    /// The models Ollama has.
     model_list: Vec<ModelInfo>,
     /// The request for models in flight. Dropping it ignores the answer.
     models_request: Option<Task<()>>,
-    model_menu_open: bool,
-    model_select: Entity<SelectState<SearchableVec<ModelItem>>>,
+    /// The name of the chat model or the key of the image model in use.
+    selected: Option<String>,
+    /// What the model list leaves out, for the models asked about so far.
+    facts: HashMap<ModelInfo, ModelFacts>,
+    facts_request: Option<Task<()>>,
+    /// Only the picker shows them, so they can wait until it is first opened.
+    wants_facts: bool,
+    picker_open: bool,
+    picker_focus: FocusHandle,
+    models_scroll: ScrollHandle,
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     sidebar_open: bool,
     search_open: bool,
     search: Entity<InputState>,
-    settings_open: bool,
+    page: Page,
+    library: Vec<LibraryItem>,
+    /// The files of the pictures that have a thumbnail.
+    thumbnails: HashSet<String>,
+    thumbnails_request: Option<Task<()>>,
     settings_host: Entity<InputState>,
     settings_status: Option<SettingsStatus>,
     /// For the parts that are drawn without a context of the app's own.
@@ -258,11 +231,6 @@ impl ChatApp {
     pub fn new(store: Store, ollama: Ollama, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let chats = store.load().into_iter().map(Chat::new).collect();
 
-        let model_select =
-            cx.new(|cx| SelectState::new(SearchableVec::new(Vec::new()), None, window, cx));
-        // The picker doesn't say when its menu opens, but it hands focus to
-        // another handle while it is open.
-        let closed_focus = model_select.focus_handle(cx);
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(MIN_PROMPT_ROWS, MAX_PROMPT_ROWS)
@@ -289,39 +257,9 @@ impl ChatApp {
                 InputEvent::Change => cx.notify(),
                 _ => {}
             }),
-            cx.subscribe_in(
-                &model_select,
-                window,
-                |this, _, event: &SelectEvent<SearchableVec<ModelItem>>, window, cx| {
-                    let SelectEvent::Confirm(Some(model)) = event else {
-                        return;
-                    };
-                    this.download_error = None;
-                    // Ready to type, once the menu has let go of the focus.
-                    let input = this.input.clone();
-                    window.defer(cx, move |window, cx| {
-                        input.update(cx, |input, cx| input.focus(window, cx))
-                    });
-                    cx.notify();
-                    if let Some(id) = this.current.clone()
-                        && let Some(chat) = this.chat_mut(&id)
-                    {
-                        chat.data.model = model.clone();
-                        this.save(&id, cx);
-                    }
-                },
-            ),
             // Follow the system between light and dark.
             cx.observe_window_appearance(window, |_, window, cx| {
                 Theme::sync_system_appearance(Some(window), cx)
-            }),
-            // Look for newly installed models whenever the menu opens.
-            cx.observe_in(&model_select, window, move |this, select, window, cx| {
-                let open = select.focus_handle(cx) != closed_focus;
-                if open && !this.model_menu_open {
-                    this.refresh_models(window, cx);
-                }
-                this.model_menu_open = open;
             }),
             // Keep what has arrived of any reply that quitting cuts short.
             cx.on_app_quit(|this, cx| {
@@ -361,6 +299,7 @@ impl ChatApp {
             installed: Vec::new(),
             download: None,
             download_error: None,
+            removing: None,
             shape: Shape::default(),
             style: None,
             edit_last: true,
@@ -369,21 +308,29 @@ impl ChatApp {
             models: Models::Loading,
             model_list: Vec::new(),
             models_request: None,
-            model_menu_open: false,
-            model_select,
+            selected: None,
+            facts: HashMap::new(),
+            facts_request: None,
+            wants_facts: false,
+            picker_open: false,
+            picker_focus: cx.focus_handle(),
+            models_scroll: ScrollHandle::new(),
             input,
             scroller,
             sidebar_open: true,
             search_open: false,
             search,
-            settings_open: false,
+            page: Page::Chat,
+            library: Vec::new(),
+            thumbnails: HashSet::new(),
+            thumbnails_request: None,
             settings_host,
             settings_status: None,
             this: cx.weak_entity(),
             placeholder: "Ask anything",
             _subscriptions,
         };
-        this.load_models(window, cx);
+        this.load_models(cx);
 
         // Redraw now and then, so the history's date groups move on at midnight.
         cx.spawn(async move |this, cx| {
@@ -442,15 +389,15 @@ impl ChatApp {
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open {
-            self.settings_open = false;
+        if self.page == Page::Settings {
+            self.page = Page::Chat;
             self.input.update(cx, |input, cx| input.focus(window, cx));
         } else {
             let host = self.saved_host();
             self.settings_host
                 .update(cx, |input, cx| input.set_value(host, window, cx));
             self.settings_status = None;
-            self.settings_open = true;
+            self.page = Page::Settings;
         }
         cx.notify();
     }
@@ -470,7 +417,8 @@ impl ChatApp {
                     .update(cx, |input, cx| input.set_value(host.clone(), window, cx));
                 self.settings_status = Some(SettingsStatus::Saved);
                 self.ollama = Ollama::new(&host);
-                self.load_models(window, cx);
+                self.facts.clear();
+                self.load_models(cx);
             }
             Err(err) => {
                 self.settings_status = Some(SettingsStatus::Failed(format!("{err:#}").into()));
@@ -495,61 +443,60 @@ impl ChatApp {
         self.current_chat().is_some_and(|chat| chat.reply.is_some())
     }
 
-    fn selected_model(&self, cx: &App) -> Option<String> {
-        self.model_select.read(cx).selected_value().cloned()
+    /// Whether the model can be picked, even if it isn't downloaded yet.
+    fn has_model(&self, key: &str) -> bool {
+        self.model_list.iter().any(|model| model.name == key)
+            || self.studio.is_some() && images::find(key).is_some()
     }
 
     /// The selected model, if it is one that makes images.
-    fn image_model(&self, cx: &App) -> Option<&'static ImageModel> {
-        images::find(self.model_select.read(cx).selected_value()?)
+    fn image_model(&self) -> Option<&'static ImageModel> {
+        images::find(self.selected.as_ref()?)
     }
 
     /// The picture that the next prompt could change.
-    fn editable_picture(&self, cx: &App) -> Option<&Picture> {
-        self.image_model(cx).filter(|m| m.supports_editing)?;
+    fn editable_picture(&self) -> Option<&Picture> {
+        self.image_model().filter(|m| m.supports_editing)?;
         self.current_chat()?.data.pictures().next_back()
     }
 
     fn can_send(&self, cx: &App) -> bool {
         !self.is_replying()
-            && self.selected_model(cx).is_some()
+            && self.selected.is_some()
             && self
-                .image_model(cx)
+                .image_model()
                 .is_none_or(|model| self.installed.contains(&model))
             && !self.input.read(cx).value().trim().is_empty()
     }
 
-    fn load_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_models(&mut self, cx: &mut Context<Self>) {
         self.models = Models::Loading;
         cx.notify();
-        self.fetch_models(false, window, cx);
+        self.fetch_models(false, cx);
     }
 
     /// Ask for the models again without disturbing what is on screen.
-    fn refresh_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_models(&mut self, cx: &mut Context<Self>) {
         if self.models_request.is_none() {
-            self.fetch_models(true, window, cx);
+            self.fetch_models(true, cx);
         }
     }
 
     /// Replaces any request in flight, which may be for a previous host.
-    fn fetch_models(&mut self, quiet: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn fetch_models(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let ollama = self.ollama.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
         std::thread::spawn(move || tx.send(ollama.models()));
-        self.models_request = Some(cx.spawn_in(window, async move |this, cx| {
+        self.models_request = Some(cx.spawn(async move |this, cx| {
             let Ok(result) = rx.await else { return };
-            this.update_in(cx, |this, window, cx| {
+            this.update(cx, |this, cx| {
                 this.models_request = None;
                 match result {
                     Ok(models) => {
                         this.models = Models::Ready;
-                        // Leave an unchanged menu alone, so it doesn't jump.
-                        if !quiet
-                            || models != this.model_list
-                            || this.installed_models() != this.installed
-                        {
-                            this.set_models(models, quiet, window, cx);
+                        this.set_models(models);
+                        if this.wants_facts {
+                            this.describe_models(cx);
                         }
                     }
                     // A list already shown is better than an error.
@@ -558,7 +505,7 @@ impl ChatApp {
                         this.models = Models::Failed(err.to_string().into());
                         // Making images doesn't take Ollama.
                         if this.studio.is_some() {
-                            this.set_models(Vec::new(), quiet, window, cx);
+                            this.set_models(Vec::new());
                         }
                     }
                 }
@@ -576,70 +523,39 @@ impl ChatApp {
         models.filter(|model| studio.is_installed(model)).collect()
     }
 
-    /// Fill the picker with Ollama's `models`, then the ones for images.
-    fn set_models(
-        &mut self,
-        models: Vec<ModelInfo>,
-        quiet: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.model_list = models.clone();
-        let previous = self.selected_model(cx);
+    /// Take in what Ollama has now, and which image models are downloaded.
+    fn set_models(&mut self, models: Vec<ModelInfo>) {
+        self.model_list = models;
         self.installed = self.installed_models();
-        let mut items: Vec<ModelItem> = models.into_iter().map(ModelItem::Chat).collect();
-        if self.studio.is_some() {
-            items.extend(images::models().iter().map(|model| ModelItem::Image {
-                key: model.key(),
-                model,
-                installed: self.installed.contains(&model),
-            }));
-        }
-        self.model_select.update(cx, |select, cx| {
-            select.set_items(SearchableVec::new(items), window, cx);
-        });
-        // Selecting scrolls the menu, so a quiet refresh only does it when
-        // the selected model is gone.
-        if !quiet || self.selected_model(cx).is_none() {
-            self.select_model(previous, window, cx);
-        }
+        self.select_model();
     }
 
-    /// Show the open chat's model. A new chat keeps `preferred`, then falls
-    /// back to the last model used, then to the first one installed.
-    fn select_model(
-        &mut self,
-        preferred: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let candidates: Vec<String> = match self.current_chat() {
-            Some(chat) => vec![chat.data.model.clone()],
-            None => preferred
-                .into_iter()
-                .chain(self.chats.first().map(|c| c.data.model.clone()))
-                .collect(),
+    /// Select the open chat's model. A new chat keeps the one selected, then
+    /// falls back to the last one used, then to the first one there is.
+    fn select_model(&mut self) {
+        if let Some(chat) = self.current_chat() {
+            // One whose model was removed asks for a new choice.
+            let model = chat.data.model.clone();
+            self.selected = self.has_model(&model).then_some(model);
+            return;
+        }
+        let last = self.chats.first().map(|chat| chat.data.model.clone());
+        let first = match self.model_list.first() {
+            Some(model) => Some(model.name.clone()),
+            None => images::models().first().map(ImageModel::key),
         };
-        let is_new_chat = self.current.is_none();
-        self.model_select.update(cx, |select, cx| {
-            for model in &candidates {
-                select.set_selected_value(model, window, cx);
-                if select.selected_value().is_some() {
-                    return;
-                }
-            }
-            // An existing chat whose model was removed asks for a new choice.
-            let first = is_new_chat.then(Default::default);
-            select.set_selected_index(first, window, cx);
-        });
+        let candidates = [self.selected.take(), last, first];
+        self.selected = candidates
+            .into_iter()
+            .flatten()
+            .find(|model| self.has_model(model));
     }
 
     fn open_chat(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_open = false;
+        self.page = Page::Chat;
         if self.current != id {
-            let model = self.selected_model(cx);
             self.current = id;
-            self.select_model(model, window, cx);
+            self.select_model();
             let count = self.current_chat().map_or(0, |c| c.data.messages.len());
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
             self.edit_last = true;
@@ -658,7 +574,7 @@ impl ChatApp {
         if !self.can_send(cx) {
             return;
         }
-        let Some(model) = self.selected_model(cx) else {
+        let Some(model) = self.selected.clone() else {
             return;
         };
         let text = self.input.read(cx).value().trim().to_string();
@@ -672,7 +588,7 @@ impl ChatApp {
             .and_then(|id| self.chats.iter().position(|chat| &chat.data.id == id));
         let mut chat = match existing {
             Some(ix) => self.chats.remove(ix),
-            None => Chat::new(Conversation::new(&text, model.to_string())),
+            None => Chat::new(Conversation::new(&text, model)),
         };
         chat.data.push(Role::User, text);
         let id = chat.data.id.clone();
@@ -764,7 +680,7 @@ impl ChatApp {
             return;
         };
         let Some(studio) = studio else {
-            chat.error = Some("Image generation isn’t set up. Run scripts/setup-images.sh.".into());
+            chat.error = Some("Image generation isn’t set up. Settings has the steps.".into());
             return cx.notify();
         };
         let Some(prompt) = chat.data.messages.last().map(|m| m.content.clone()) else {
@@ -850,6 +766,7 @@ impl ChatApp {
             self.edit_last = true;
         }
         self.finish_reply(id, result, cx);
+        self.refresh_library(cx);
         if is_current {
             self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         }
@@ -864,12 +781,7 @@ impl ChatApp {
         }));
     }
 
-    fn start_download(
-        &mut self,
-        model: &'static ImageModel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_download(&mut self, model: &'static ImageModel, cx: &mut Context<Self>) {
         let Some(studio) = &self.studio else { return };
         self.download_error = None;
         let (tx, mut rx) = mpsc::unbounded();
@@ -883,9 +795,9 @@ impl ChatApp {
                 tx.unbounded_send(JobEvent::Finished(result)).ok();
             },
         );
-        let task = cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
-                let updated = this.update_in(cx, |this, window, cx| {
+                let updated = this.update(cx, |this, cx| {
                     match event {
                         JobEvent::Progress(progress) => {
                             if let Some(download) = &mut this.download {
@@ -893,8 +805,9 @@ impl ChatApp {
                             }
                         }
                         JobEvent::Finished(result) => {
-                            this.download_error = result.err().map(|err| err.to_string().into());
-                            this.set_models(this.model_list.clone(), true, window, cx);
+                            this.download_error =
+                                result.err().map(|err| (model, err.to_string().into()));
+                            this.set_models(this.model_list.clone());
                             // Last, as it holds this very task.
                             this.download = None;
                         }
@@ -1100,9 +1013,12 @@ impl ChatApp {
         if let Some(ix) = self.chats.iter().position(|chat| chat.data.id == id) {
             let chat = self.chats.remove(ix);
             self.store.delete_pictures(&chat.data);
+            self.refresh_library(cx);
         }
         if self.current.as_deref() == Some(id) {
+            let page = self.page;
             self.open_chat(None, window, cx);
+            self.page = page;
         }
         cx.notify();
     }
@@ -1154,17 +1070,17 @@ impl ChatApp {
     /// The title bar, laid over the top of the sidebar and the panel: the
     /// sidebar buttons, which stay put, and the title of what the panel shows.
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = if self.settings_open {
-            Some(("Settings".to_string(), None))
-        } else {
-            self.current_chat().map(|chat| {
+        let title = match self.page {
+            Page::Settings => Some(("Settings".to_string(), None)),
+            Page::Library => Some(("Library".to_string(), None)),
+            Page::Chat => self.current_chat().map(|chat| {
                 let dot: Hsla = if chat.reply.is_some() {
                     cx.theme().primary
                 } else {
                     rgb(IDLE).into()
                 };
                 (chat.data.title.clone(), Some(dot))
-            })
+            }),
         };
         let padding = if cfg!(target_os = "macos") && !window.is_fullscreen() {
             TRAFFIC_LIGHTS_PADDING
@@ -1313,6 +1229,7 @@ impl ChatApp {
         let items = self.render_history(&query, cx);
         let no_matches = items.is_empty() && !query.is_empty();
         let shortcut = Kbd::binding_for_action(&NewChat, Some(KEY_CONTEXT), window);
+        let is_new = self.page == Page::Chat && self.current.is_none();
 
         v_flex()
             .w(SIDEBAR_WIDTH)
@@ -1335,38 +1252,42 @@ impl ChatApp {
                     .child(div().text_size(px(20.)).font_medium().child("Chat")),
             )
             .child(
-                h_flex()
-                    .id("new-chat")
-                    .test_support()
-                    .tab_index(0)
-                    .role(gpui_kit::Role::Button)
-                    .aria_label("New chat")
-                    // Only as wide as what is in it.
-                    .self_start()
+                v_flex()
                     .flex_shrink_0()
-                    .h(px(32.))
-                    .px(px(12.))
-                    .gap(px(8.))
-                    .items_center()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(cx.theme().secondary)
-                    .hover(|this| this.bg(cx.theme().secondary_hover))
-                    .text_size(px(13.))
-                    .font_medium()
-                    .text_color(cx.theme().foreground)
-                    .child(Icon::new(LucideIcon::Plus).size(px(15.)))
-                    .child("New chat")
-                    .children(shortcut.map(|shortcut| {
-                        div()
-                            .id("new-chat-shortcut")
-                            .test_support()
-                            .flex_shrink_0()
-                            .text_size(LABEL_SIZE)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(shortcut.appearance(false))
-                    }))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_chat(None, window, cx))),
+                    .gap(px(2.))
+                    .child(
+                        nav_row("new-chat", LucideIcon::Plus, "New chat", is_new, cx)
+                            .children(shortcut.map(|shortcut| {
+                                div()
+                                    .id("new-chat-shortcut")
+                                    .test_support()
+                                    .ml_auto()
+                                    .flex_shrink_0()
+                                    .text_size(LABEL_SIZE)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(shortcut.appearance(false))
+                            }))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_chat(None, window, cx)),
+                            ),
+                    )
+                    .child(
+                        nav_row("open-models", LucideIcon::Boxes, "Models", false, cx).on_click(
+                            cx.listener(|this, _, window, cx| this.open_models(false, window, cx)),
+                        ),
+                    )
+                    .child(
+                        nav_row(
+                            "open-library",
+                            LucideIcon::Images,
+                            "Library",
+                            self.page == Page::Library,
+                            cx,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_library(window, cx)),
+                        ),
+                    ),
             )
             .when(self.search_open, |this| {
                 this.child(Input::new(&self.search).small().cleanable(true))
@@ -1392,26 +1313,20 @@ impl ChatApp {
                 ),
             )
             .child(
-                row("open-settings")
-                    .role(gpui_kit::Role::Button)
-                    .aria_label("Settings")
-                    .gap(px(8.))
-                    .map(|this| {
-                        if self.settings_open {
-                            this.bg(ACTIVE_ROW.bg(cx)).text_color(cx.theme().foreground)
-                        } else {
-                            this.hover(|this| this.bg(HOVERED_ROW.bg(cx)))
-                        }
-                    })
-                    .child(Icon::new(LucideIcon::Settings).size(px(16.)))
-                    .child("Settings")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
+                nav_row(
+                    "open-settings",
+                    LucideIcon::Settings,
+                    "Settings",
+                    self.page == Page::Settings,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
             )
     }
 
     fn render_row(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let id = chat.data.id.clone();
-        let is_active = self.current.as_ref() == Some(&id) && !self.settings_open;
+        let is_active = self.current.as_ref() == Some(&id) && self.page == Page::Chat;
         row(SharedString::from(format!("chat-{id}")))
             .group("chat-row")
             .role(gpui_kit::Role::Button)
@@ -1673,8 +1588,8 @@ impl ChatApp {
 
     /// A new chat: a greeting, or what is wrong with Ollama.
     fn render_new_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_models = self.selected_model(cx).is_some();
-        let (title, detail): (&str, SharedString) = match (&self.models, self.image_model(cx)) {
+        let has_models = self.selected.is_some();
+        let (title, detail): (&str, SharedString) = match (&self.models, self.image_model()) {
             (Models::Failed(error), Some(_)) => (
                 "What will you create?",
                 format!("Only image models are available. {error}").into(),
@@ -1693,21 +1608,23 @@ impl ChatApp {
                 "Pick a style, then describe your idea below.".into(),
             ),
             (Models::Loading, None) => ("Connecting to Ollama…", "".into()),
-            (Models::Failed(error), None) => ("Ollama isn’t available", error.clone()),
-            (Models::Ready, None) if !has_models => (
-                "No models installed",
-                "Install one in a terminal, for example: ollama pull llama3.2".into(),
-            ),
+            (Models::Failed(_), None) => ("Ollama isn’t available", OLLAMA_NEEDED.into()),
+            (Models::Ready, None) if !has_models => ("No models installed", MODEL_NEEDED.into()),
             (Models::Ready, None) if self.studio.is_some() => (
                 "What’s on your mind?",
                 "Ask anything, or pick an image model to create a picture.".into(),
             ),
             (Models::Ready, None) => ("What’s on your mind?", "Ask anything below.".into()),
         };
-        let needs_retry = match &self.models {
-            Models::Loading => false,
-            Models::Failed(_) => true,
-            Models::Ready => !has_models,
+        // Someone here to make images can do without a chat model.
+        let help = match &self.models {
+            Models::Ready if has_models => None,
+            _ => self.render_ollama_help(["get-ollama", "copy-pull", "retry-models"], cx),
+        };
+        // With an image model picked, the text above already has the error.
+        let error = match &self.models {
+            Models::Failed(error) if self.image_model().is_none() => Some(error.clone()),
+            _ => None,
         };
         // In a window too short for it, this gives way before the prompt does.
         v_flex()
@@ -1733,13 +1650,69 @@ impl ChatApp {
                         .child(detail),
                 )
             })
-            .when(needs_retry, |this| {
-                this.child(
-                    chip("retry-models", LucideIcon::RotateCw, "Try again", false, cx)
-                        .mt(px(4.))
-                        .on_click(cx.listener(|this, _, window, cx| this.load_models(window, cx))),
+            .children(help)
+            .children(error.map(|error| {
+                div()
+                    .text_size(px(12.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(error)
+            }))
+    }
+
+    /// The next step towards a first chat model, if there are none: getting
+    /// Ollama, or else a model for it. The ids are for the download button, the
+    /// copy button and the retry button.
+    fn render_ollama_help(
+        &self,
+        [get, copy, retry]: [&'static str; 3],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let failed = match &self.models {
+            Models::Failed(_) => true,
+            Models::Ready if self.model_list.is_empty() => false,
+            _ => return None,
+        };
+        let step = if failed {
+            chip(get, LucideIcon::Download, "Get Ollama", false, cx)
+                .on_click(|_, _, cx| cx.open_url(OLLAMA_DOWNLOAD))
+                .into_any_element()
+        } else {
+            h_flex()
+                .flex_shrink_0()
+                .h(px(32.))
+                .pl(px(12.))
+                .pr(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .rounded(px(16.))
+                .bg(cx.theme().secondary)
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(12.5))
+                        .child(PULL_COMMAND),
                 )
-            })
+                .child(
+                    Clipboard::new(copy)
+                        .xsmall()
+                        .tooltip("Copy")
+                        .value(PULL_COMMAND),
+                )
+                .into_any_element()
+        };
+        let row = h_flex()
+            .flex_shrink_0()
+            .flex_wrap()
+            .gap(px(8.))
+            .my(px(4.))
+            .items_center()
+            .child(step)
+            .child(
+                chip(retry, LucideIcon::RotateCw, "Try again", false, cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.load_models(cx))),
+            );
+        Some(row.into_any_element())
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1750,7 +1723,7 @@ impl ChatApp {
                 studio.models_dir().display()
             )
             .into(),
-            None => "Not set up. Run scripts/setup-images.sh, then reopen the app.".into(),
+            None => IMAGES_NEEDED.into(),
         };
         let data_dir = self.store.dir().display().to_string();
         let (status, status_color): (SharedString, _) = match (&self.settings_status, &self.models)
@@ -1911,7 +1884,12 @@ impl ChatApp {
                                     .line_height(px(18.))
                                     .text_color(muted)
                                     .child(images),
-                            ),
+                            )
+                            .when(self.studio.is_none(), |this| {
+                                this.child(
+                                    h_flex().child(image_setup_button("settings-image-setup", cx)),
+                                )
+                            }),
                     )
                     .child(
                         v_flex()
@@ -2032,7 +2010,7 @@ impl ChatApp {
                 })
             });
         let mut options = vec![styles.into_any_element(), shapes.into_any_element()];
-        if self.editable_picture(cx).is_some() {
+        if self.editable_picture().is_some() {
             let edit = chip(
                 "edit-last",
                 LucideIcon::WandSparkles,
@@ -2068,7 +2046,7 @@ impl ChatApp {
                 .bg(cx.theme().muted)
                 .text_size(px(13.))
         };
-        if let Some(error) = &self.download_error {
+        if let Some((_, error)) = &self.download_error {
             return Some(
                 card()
                     .child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger))
@@ -2105,7 +2083,7 @@ impl ChatApp {
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> Div {
-        let image_model = self.image_model(cx);
+        let image_model = self.image_model();
         let missing = image_model.filter(|model| !self.installed.contains(model));
         let action = if self.is_replying() {
             chip("stop", LucideIcon::Square, "Stop", false, cx)
@@ -2117,9 +2095,7 @@ impl ChatApp {
             let is_free = self.download.is_none();
             main_button("download-model", LucideIcon::Download, "Download", is_free)
                 .disabled(!is_free)
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.start_download(model, window, cx)),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| this.start_download(model, cx)))
         } else {
             let can_send = self.can_send(cx);
             let (icon, label) = match image_model {
@@ -2136,12 +2112,14 @@ impl ChatApp {
         };
         let controls = h_flex()
             .flex_shrink_0()
+            // The options get a line of their own where there is no room.
+            .flex_wrap()
             .items_end()
             .gap(px(8.))
             .child(
                 h_flex()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_grow(1.)
+                    .max_w_full()
                     .flex_wrap()
                     .gap(px(8.))
                     // Centred on the taller button beside them.
@@ -2151,23 +2129,11 @@ impl ChatApp {
             .child(
                 h_flex()
                     .flex_shrink_0()
+                    .ml_auto()
                     .h(px(38.))
                     .gap(px(10.))
                     .items_center()
-                    .child(
-                        div()
-                            .max_w(px(190.))
-                            .text_color(cx.theme().sidebar_foreground)
-                            .child(
-                                Select::new(&self.model_select)
-                                    .small()
-                                    .appearance(false)
-                                    .text_size(px(13.))
-                                    .font_medium()
-                                    .menu_width(px(340.))
-                                    .placeholder("Select a model"),
-                            ),
-                    )
+                    .child(self.render_picker(cx))
                     .child(action),
             );
 
@@ -2216,6 +2182,12 @@ fn frame<E: Styled>(element: E, shape: Shape) -> E {
         .max_w_full()
         .aspect_ratio(ratio)
         .rounded(px(24.))
+}
+
+/// Opens the steps for setting up image generation.
+fn image_setup_button(id: &'static str, cx: &App) -> Button {
+    chip(id, LucideIcon::ExternalLink, "How to set up", false, cx)
+        .on_click(|_, _, cx| cx.open_url(IMAGE_SETUP))
 }
 
 /// Holds a picture's place while it is made, under how far along it is.
@@ -2302,6 +2274,31 @@ fn row(
         .cursor_pointer()
 }
 
+/// A sidebar row that leads somewhere other than a chat.
+fn nav_row(
+    id: &'static str,
+    icon: LucideIcon,
+    label: &'static str,
+    is_open: bool,
+    cx: &App,
+) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<> {
+    let hovered = HOVERED_ROW.bg(cx);
+    row(id)
+        .role(gpui_kit::Role::Button)
+        .aria_label(label)
+        .gap(px(9.))
+        .font_medium()
+        .map(|this| {
+            if is_open {
+                this.bg(ACTIVE_ROW.bg(cx)).text_color(cx.theme().foreground)
+            } else {
+                this.hover(move |this| this.bg(hovered))
+            }
+        })
+        .child(Icon::new(icon).size(px(16.)))
+        .child(label)
+}
+
 /// The heading a conversation is listed under, going by calendar days.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DateGroup {
@@ -2350,8 +2347,8 @@ impl DateGroup {
 
 impl Render for ChatApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let placeholder = match self.image_model(cx) {
-            Some(_) if self.edit_last && self.editable_picture(cx).is_some() => {
+        let placeholder = match self.image_model() {
+            Some(_) if self.edit_last && self.editable_picture().is_some() => {
                 "Describe how to change the image"
             }
             Some(_) => "Describe your image",
@@ -2396,8 +2393,10 @@ impl Render for ChatApp {
                     .h_full()
                     .pt(HEADER_HEIGHT)
                     .map(|this| {
-                        if self.settings_open {
+                        if self.page == Page::Settings {
                             this.child(self.render_settings(cx))
+                        } else if self.page == Page::Library {
+                            this.child(self.render_library(window, cx))
                         } else if self.current.is_some() {
                             this.child(self.render_messages(cx))
                                 .child(self.render_composer(cx))
@@ -2423,14 +2422,14 @@ mod tests {
     use gpui_kit::{
         AppContext as _, Entity, KeyBinding, TestAppContext, WindowAppearance, WindowHandle,
         base::Root,
-        component::ActiveTheme as _,
+        component::{ActiveTheme as _, WindowExt as _},
         px, size,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
 
     use jiff::{Timestamp, tz::TimeZone};
 
-    use super::{ChatApp, SearchableListItem as _};
+    use super::ChatApp;
     use crate::{
         KEY_CONTEXT, NewChat,
         ollama::{
@@ -2511,16 +2510,35 @@ mod tests {
         r#"{"models":[{"name":"c:latest"},{"name":"a:latest"},{"name":"b:7b"}]}"#,
     );
 
-    fn open_model_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, app: &Entity<ChatApp>) {
+    fn open_models(cx: &mut TestAppContext, window: WindowHandle<Root>) {
         cx.update_window(window.into(), |_, window, cx| {
-            let select = app.read(cx).model_select.clone();
-            select.update(cx, |select, cx| select.focus(window, cx));
             window.render_frame(cx);
-            window.press("enter", cx);
+            window.click("open-models", cx);
         })
         .unwrap();
         cx.run_until_parked();
-        cx.read(|cx| assert!(app.read(cx).model_menu_open));
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.has_active_dialog(cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn shows(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some()
+        })
+        .unwrap()
     }
 
     fn names(app: &ChatApp) -> Vec<&str> {
@@ -2528,99 +2546,79 @@ mod tests {
     }
 
     #[test]
-    fn hides_only_the_latest_tag() {
+    fn names_models() {
         for (name, shown) in [
-            ("lfm3:latest", "lfm3"),
-            ("lfm3", "lfm3"),
+            ("lfm3:latest", "Liquid FM 3"),
+            ("lfm3:1.7b", "Liquid FM 3 1.7b"),
+            ("mistral:latest", "mistral"),
             ("qwen3:7b", "qwen3:7b"),
             ("hf.co/a/b:latest", "hf.co/a/b"),
         ] {
             assert_eq!(super::display_name(name), shown);
         }
-        let item = super::ModelItem::Chat(crate::ollama::ModelInfo {
-            name: "lfm3:latest".into(),
-            ..Default::default()
-        });
-        assert_eq!(item.title(), "lfm3");
-        assert_eq!(item.value(), "lfm3:latest");
     }
 
     #[gpui_kit::test]
-    async fn opening_the_model_menu_refreshes_it(cx: &mut TestAppContext) {
+    async fn opening_the_models_refreshes_them(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         // Each response answers one request, so an extra one would show.
-        let (window, app) = open(
-            cx,
-            temp.path(),
-            vec![MODELS, MORE_MODELS, FAILURE, MODELS, MODELS],
-        );
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
-        cx.update_window(window.into(), |_, window, cx| {
-            app.update(cx, |app, cx| {
-                app.select_model(Some("b:7b".into()), window, cx)
-            });
-        })
-        .unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS, MORE_MODELS, FAILURE, MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        cx.update(|cx| {
+            app.update(cx, |app, _| app.selected = Some("b:7b".into()));
+        });
         let close = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, window, cx| {
-                window.render_frame(cx);
                 window.press("escape", cx);
+                assert!(!window.has_active_dialog(cx));
             })
             .unwrap();
             cx.run_until_parked();
-            cx.read(|cx| assert!(!app.read(cx).model_menu_open));
         };
         let answered = |app: &ChatApp, _: &gpui_kit::App| app.models_request.is_none();
+        let check = |cx: &mut TestAppContext, expected: &[&str]| {
+            cx.read(|cx| {
+                let app = app.read(cx);
+                assert_eq!(names(app), expected);
+                assert!(matches!(app.models, super::Models::Ready));
+                assert_eq!(app.selected.as_deref(), Some("b:7b"));
+            });
+        };
 
-        open_model_menu(cx, window, &app);
-        cx.read(|cx| {
-            let app = app.read(cx);
-            assert!(app.models_request.is_some());
-            assert!(matches!(app.models, super::Models::Ready));
-        });
+        open_models(cx, window);
         wait(cx, window, &app, answered).await;
-        cx.read(|cx| {
-            let app = app.read(cx);
-            assert_eq!(names(app), ["c:latest", "a:latest", "b:7b"]);
-            assert_eq!(app.selected_model(cx).as_deref(), Some("b:7b"));
-            assert!(app.model_menu_open);
-        });
+        check(cx, &["c:latest", "a:latest", "b:7b"]);
+        assert!(shows(cx, window, "model-c:latest"));
+        // The one in use has nothing to click.
+        assert!(shows(cx, window, "model-b:7b") && !shows(cx, window, "use-b:7b"));
 
         // A failed refresh keeps the list.
         close(cx);
-        open_model_menu(cx, window, &app);
+        open_models(cx, window);
         wait(cx, window, &app, answered).await;
-        cx.read(|cx| {
-            let app = app.read(cx);
-            assert_eq!(names(app).len(), 3);
-            assert!(matches!(app.models, super::Models::Ready));
-            assert_eq!(app.selected_model(cx).as_deref(), Some("b:7b"));
-        });
+        check(cx, &["c:latest", "a:latest", "b:7b"]);
 
         // A removed model leaves the list.
         close(cx);
-        open_model_menu(cx, window, &app);
+        open_models(cx, window);
         wait(cx, window, &app, answered).await;
-        cx.read(|cx| {
-            let app = app.read(cx);
-            assert_eq!(names(app), ["a:latest", "b:7b"]);
-            assert_eq!(app.selected_model(cx).as_deref(), Some("b:7b"));
-        });
+        check(cx, &["a:latest", "b:7b"]);
+        assert!(!shows(cx, window, "model-c:latest"));
+    }
 
-        // Clicking opens it too, and an unchanged list leaves it open.
-        close(cx);
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.click("input", cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        cx.read(|cx| assert!(app.read(cx).models_request.is_some()));
-        wait(cx, window, &app, answered).await;
+    #[gpui_kit::test]
+    async fn learns_more_about_each_model(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        // The last list is never asked for, but keeps the server around.
+        let (window, app) = open(cx, temp.path(), vec![MODELS, MODELS, MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        cx.read(|cx| assert!(app.read(cx).facts_request.is_none()));
+        open_models(cx, window);
+        wait(cx, window, &app, |app, _| app.facts.len() == 2).await;
         cx.read(|cx| {
             let app = app.read(cx);
-            assert!(app.model_menu_open);
-            assert_eq!(app.selected_model(cx).as_deref(), Some("b:7b"));
+            let facts = &app.facts[&app.model_list[0]];
+            assert_eq!(facts.context_length, Some(262_144));
         });
     }
 
@@ -2628,16 +2626,16 @@ mod tests {
     async fn a_new_host_outdates_a_refresh(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS, MORE_MODELS]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window.into(), |_, _, cx| {
             app.update(cx, |app, cx| {
-                app.refresh_models(window, cx);
+                app.refresh_models(cx);
                 app.ollama = Ollama::new(&serve(vec![(
                     "200 OK",
                     r#"{"models":[{"name":"d:latest"}]}"#,
                 )]));
-                app.load_models(window, cx);
+                app.load_models(cx);
             });
         })
         .unwrap();
@@ -2667,13 +2665,13 @@ mod tests {
             .unwrap()
         };
         wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
-        check(cx, &["retry-models", "composer"]);
+        check(cx, &["get-ollama", "retry-models", "composer"]);
 
         cx.update_window(window.into(), |_, window, cx| {
             window.click("retry-models", cx)
         })
         .unwrap();
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
         check(cx, &["composer"]);
 
         // A long prompt still leaves the whole composer on screen.
@@ -2685,6 +2683,38 @@ mod tests {
         })
         .unwrap();
         check(cx, &["composer"]);
+    }
+
+    #[gpui_kit::test]
+    async fn shows_the_way_to_a_first_model(cx: &mut TestAppContext) {
+        let none = ("200 OK", r#"{"models":[]}"#);
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open(cx, temp.path(), vec![FAILURE, none, none, MODELS]);
+        let answered = |app: &ChatApp, _: &gpui_kit::App| app.models_request.is_none();
+        wait(cx, window, &app, answered).await;
+        click(cx, window, "get-ollama");
+        assert_eq!(cx.opened_url().as_deref(), Some(super::OLLAMA_DOWNLOAD));
+
+        // Ollama is there now, but has no models.
+        click(cx, window, "retry-models");
+        wait(cx, window, &app, answered).await;
+        assert!(!shows(cx, window, "get-ollama"));
+        click(cx, window, "copy-pull");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some(super::PULL_COMMAND));
+
+        // The sheet with every model has the same steps, and those for images.
+        open_models(cx, window);
+        wait(cx, window, &app, answered).await;
+        assert!(shows(cx, window, "models-copy-pull"));
+        click(cx, window, "models-image-setup");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/bm611/chat#images")
+        );
+        click(cx, window, "models-retry");
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        assert!(!shows(cx, window, "models-copy-pull"));
     }
 
     #[test]
@@ -2731,7 +2761,7 @@ mod tests {
             ids.push(gpui_kit::SharedString::from(format!("chat-{}", chat.id)));
         }
         let (window, app) = open(cx, temp.path(), vec![MODELS]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -2769,7 +2799,7 @@ mod tests {
         Store::new(temp.path().into()).save(&chat).unwrap();
         let id = gpui_kit::SharedString::from(format!("chat-{}", chat.id));
         let (window, app) = open(cx, temp.path(), vec![MODELS]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -2796,7 +2826,7 @@ mod tests {
         chat.push(Role::User, "Hi".into());
         Store::new(temp.path().into()).save(&chat).unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -2850,7 +2880,7 @@ mod tests {
         cx.update(|cx| {
             cx.bind_keys([KeyBinding::new("cmd-n", NewChat, Some(KEY_CONTEXT))]);
         });
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -2866,7 +2896,7 @@ mod tests {
     async fn chats_and_keeps_history(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS, REPLY, TITLE, FAILURE, REPLY]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         let send = |cx: &mut TestAppContext, text: &str| {
             cx.update_window(window.into(), |_, window, cx| {
@@ -2952,7 +2982,7 @@ mod tests {
         );
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS, SEARCH_CALL, REPLY, TITLE]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
         let exa = Exa::at(&format!("http://{}", serve(vec![PAGES])), "key");
         cx.update(|cx| app.update(cx, |app, _| app.exa = Some(exa)));
 
@@ -2989,7 +3019,7 @@ mod tests {
         });
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open_at(cx, temp.path(), &host);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         type_and_send(cx, window, "Hi there");
         wait(cx, window, &app, |app, _| {
@@ -3025,7 +3055,7 @@ mod tests {
     async fn a_failed_title_is_silent_and_tried_again(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS, REPLY, FAILURE, REPLY, TITLE]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         type_and_send(cx, window, "Hi there");
         wait(cx, window, &app, settled).await;
@@ -3062,7 +3092,7 @@ mod tests {
         });
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open_at(cx, temp.path(), &host);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         type_and_send(cx, window, "Hi there");
         wait(cx, window, &app, |app, _| {
@@ -3105,7 +3135,7 @@ mod tests {
         });
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open_at(cx, temp.path(), &host);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
         let writing_title = |count: usize| {
             move |app: &ChatApp, _: &gpui_kit::App| {
                 app.chats
@@ -3140,7 +3170,7 @@ mod tests {
     async fn prompt_stays_put_when_the_chat_starts(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS, REPLY, TITLE]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         let composer = |cx: &mut TestAppContext| {
             cx.update_window(window.into(), |_, window, cx| {
@@ -3164,7 +3194,7 @@ mod tests {
     async fn prompt_grows_with_its_text(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -3192,7 +3222,7 @@ mod tests {
     async fn draws_in_the_light_and_the_dark_theme(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         cx.update_window(window.into(), |_, window, cx| {
             for (appearance, name) in [
@@ -3212,20 +3242,20 @@ mod tests {
     async fn opens_and_closes_the_settings_page(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS]);
-        wait(cx, window, &app, |app, cx| app.selected_model(cx).is_some()).await;
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
 
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click("open-settings", cx);
             window.render_frame(cx);
-            assert!(app.read(cx).settings_open);
+            assert_eq!(app.read(cx).page, super::Page::Settings);
             assert!(window.try_find("save-settings").is_some());
             window.click("open-settings", cx);
             window.render_frame(cx);
             assert!(window.try_find("save-settings").is_none());
         })
         .unwrap();
-        cx.read(|cx| assert!(!app.read(cx).settings_open));
+        cx.read(|cx| assert_eq!(app.read(cx).page, super::Page::Chat));
     }
 
     #[gpui_kit::test]
@@ -3238,8 +3268,8 @@ mod tests {
 
         let (window, app) = open(cx, temp.path(), vec![MODELS]);
         // A new chat starts with the model used last.
-        wait(cx, window, &app, |app, cx| {
-            app.selected_model(cx).as_deref() == Some("b:7b")
+        wait(cx, window, &app, |app, _| {
+            app.selected.as_deref() == Some("b:7b")
         })
         .await;
         cx.update_window(window.into(), |_, window, cx| {
@@ -3282,11 +3312,14 @@ mod tests {
     #[cfg(unix)]
     fn pick(cx: &mut TestAppContext, window: WindowHandle<Root>, app: &Entity<ChatApp>, key: &str) {
         cx.update_window(window.into(), |_, window, cx| {
-            app.update(cx, |app, cx| app.select_model(Some(key.into()), window, cx));
+            app.update(cx, |app, _| {
+                app.selected = Some(key.into());
+                app.select_model();
+            });
             window.render_frame(cx);
         })
         .unwrap();
-        cx.read(|cx| assert_eq!(app.read(cx).selected_model(cx).as_deref(), Some(key)));
+        cx.read(|cx| assert_eq!(app.read(cx).selected.as_deref(), Some(key)));
     }
 
     #[cfg(unix)]
@@ -3310,8 +3343,7 @@ mod tests {
         let (window, app) = open_with_images(cx, temp.path(), vec![MODELS]).await;
         cx.read(|cx| {
             // Ollama's models come first, so a new chat starts with one.
-            let selected = app.read(cx).selected_model(cx);
-            assert_eq!(selected.as_deref(), Some("a:latest"));
+            assert_eq!(app.read(cx).selected.as_deref(), Some("a:latest"));
         });
         cx.update_window(window.into(), |_, window, _| {
             assert!(window.try_find("image-shape").is_none());
@@ -3433,10 +3465,7 @@ mod tests {
         let (window, app) = open_with_images(cx, temp.path(), vec![FAILURE]).await;
         cx.read(|cx| {
             let app = app.read(cx);
-            assert_eq!(
-                app.selected_model(cx).as_deref(),
-                Some("image/flux2-klein-4b")
-            );
+            assert_eq!(app.selected.as_deref(), Some("image/flux2-klein-4b"));
         });
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -3462,34 +3491,261 @@ mod tests {
         cx.read(|cx| {
             let app = app.read(cx);
             assert_eq!(app.download_error, None);
-            assert_eq!(
-                app.selected_model(cx).as_deref(),
-                Some("image/z-image-turbo")
-            );
+            assert_eq!(app.selected.as_deref(), Some("image/z-image-turbo"));
         });
     }
 
     #[cfg(unix)]
     #[gpui_kit::test]
-    async fn picking_a_model_returns_to_the_prompt(cx: &mut TestAppContext) {
+    async fn picks_a_model_above_the_prompt(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
-        let (window, app) = open_with_images(cx, temp.path(), vec![MODELS, MODELS]).await;
-        open_model_menu(cx, window, &app);
-        wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
+        let (window, app) = open_with_images(cx, temp.path(), vec![MODELS; 5]).await;
+        let answered = |app: &ChatApp, _: &gpui_kit::App| app.models_request.is_none();
+        let dialog = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| window.has_active_dialog(cx))
+                .unwrap()
+        };
+        let types = |cx: &mut TestAppContext, text: &str, expected: &str| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.input(text, cx);
+                assert_eq!(app.read(cx).input.read(cx).value(), expected);
+            })
+            .unwrap();
+        };
+
+        click(cx, window, "model-picker");
+        wait(cx, window, &app, answered).await;
+        assert!(shows(cx, window, "pick-a:latest"));
+        click(cx, window, "pick-b:7b");
+        assert!(!shows(cx, window, "picker") && !dialog(cx));
+        cx.read(|cx| assert_eq!(app.read(cx).selected.as_deref(), Some("b:7b")));
+        types(cx, "Hello", "Hello");
+
+        // The arrow keys go through the list, and stay in it.
+        for (keys, expected) in [
+            (["down", "down", "up", "enter"], "a:latest"),
+            (["down", "up", "down", "enter"], "b:7b"),
+        ] {
+            click(cx, window, "model-picker");
+            wait(cx, window, &app, answered).await;
+            for key in keys {
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    window.press(key, cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
+            assert!(!shows(cx, window, "picker"));
+            cx.read(|cx| assert_eq!(app.read(cx).selected.as_deref(), Some(expected)));
+        }
+
+        // Escape changes nothing, and gives the focus back too.
+        click(cx, window, "model-picker");
+        wait(cx, window, &app, answered).await;
+        cx.update_window(window.into(), |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!shows(cx, window, "picker"));
+        types(cx, " you", "Hello you");
+
+        // An image model that isn't there leads to where it can be had.
+        for (id, seen) in [
+            ("pick-image/z-image-turbo", "get-image/z-image-turbo"),
+            ("manage-models", "model-a:latest"),
+        ] {
+            click(cx, window, "model-picker");
+            wait(cx, window, &app, answered).await;
+            click(cx, window, id);
+            assert!(!shows(cx, window, "picker") && dialog(cx));
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let (top, bottom) = {
+                    let list = window.find("models").bounds();
+                    (list.top(), list.bottom())
+                };
+                let bounds = window.find(seen).bounds();
+                assert!(bounds.top() >= top && bounds.top() < bottom, "{bounds:?}");
+                window.press("escape", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(!dialog(cx));
+        }
+        cx.read(|cx| assert_eq!(app.read(cx).selected.as_deref(), Some("b:7b")));
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    async fn library_shows_the_pictures_of_every_chat(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open_with_images(cx, temp.path(), vec![MODELS]).await;
+        click(cx, window, "open-library");
+        assert!(shows(cx, window, "library") && !shows(cx, window, "composer"));
+        click(cx, window, "open-library");
+        assert!(!shows(cx, window, "library") && shows(cx, window, "composer"));
+
+        pick(cx, window, &app, "image/flux2-klein-4b");
+        for prompt in ["A fox", "A cat"] {
+            click(cx, window, "new-chat");
+            type_and_send(cx, window, prompt);
+            wait(cx, window, &app, settled).await;
+        }
+        // The stand-in worker leaves its pictures elsewhere.
+        let store = Store::new(temp.path().join("chats"));
+        let chats = store.load();
+        let files: Vec<_> = chats
+            .iter()
+            .flat_map(|chat| chat.pictures().cloned())
+            .collect();
+        assert_eq!(files.len(), 2);
+        std::fs::create_dir_all(store.pictures_dir()).unwrap();
+        for picture in &files {
+            let path = store.picture_path(picture);
+            image::RgbImage::new(64, 64).save(path).unwrap();
+        }
+
+        click(cx, window, "open-library");
+        wait(cx, window, &app, |app, _| app.thumbnails.len() == 2).await;
+        assert!(files.iter().all(|p| store.thumbnail_path(p).is_file()));
+        let tile = gpui_kit::SharedString::from(format!("tile-{}", files[1].file));
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.press("down", cx);
-            window.press("enter", cx);
+            window.click(tile, cx);
         })
         .unwrap();
         cx.run_until_parked();
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.page, super::Page::Chat);
+            assert_eq!(app.current.as_ref(), Some(&chats[1].id));
+        });
+
+        // A deleted chat takes its picture and thumbnail along, and leaves
+        // the library open.
+        click(cx, window, "open-library");
         cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| app.delete_chat(&chats[1].id, window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.library.len(), 1);
+            assert_eq!(app.page, super::Page::Library);
+        });
+        assert!(!store.thumbnail_path(&files[1]).exists());
+    }
+
+    #[gpui_kit::test]
+    async fn picking_a_model_returns_to_the_prompt(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().into());
+        let mut old = Conversation::new("Old", "a:latest".into());
+        old.push(Role::User, "Old".into());
+        store.save(&old).unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS, MODELS, MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_chat(Some(old.id.clone()), window, cx)
+            });
+        })
+        .unwrap();
+
+        open_models(cx, window);
+        wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
+        click(cx, window, "use-b:7b");
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(!window.has_active_dialog(cx));
             window.input("Hello", cx);
             let app = app.read(cx);
-            assert_eq!(app.selected_model(cx).as_deref(), Some("b:7b"));
+            assert_eq!(app.selected.as_deref(), Some("b:7b"));
             assert_eq!(app.input.read(cx).value(), "Hello");
         })
         .unwrap();
+        // The open chat remembers it.
+        assert_eq!(store.load()[0].model, "b:7b");
+
+        // So does closing it without picking one.
+        open_models(cx, window);
+        click(cx, window, "models-done");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.input(" you", cx);
+            assert_eq!(app.read(cx).input.read(cx).value(), "Hello you");
+        })
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    async fn downloads_and_removes_image_models(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open_with_images(cx, temp.path(), vec![FAILURE, FAILURE]).await;
+        pick(cx, window, &app, "image/flux2-klein-4b");
+        open_models(cx, window);
+        wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
+        // They come after how to get Ollama.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let down = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-1000.)));
+            window.scroll("models", down, cx);
+        })
+        .unwrap();
+        assert!(!shows(cx, window, "use-image/flux2-klein-4b"));
+        assert!(!shows(cx, window, "use-image/z-image-turbo"));
+
+        click(cx, window, "get-image/z-image-turbo");
+        wait(cx, window, &app, |app, _| app.download.is_none()).await;
+        assert_eq!(image_requests(temp.path())[0]["action"], "download");
+
+        // Removing asks first, and can be called off.
+        let flux = temp.path().join("models/flux2-klein-4b");
+        click(cx, window, "remove-image/flux2-klein-4b");
+        cx.update_window(window.into(), |_, window, cx| window.press("escape", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(flux.exists());
+        click(cx, window, "remove-image/flux2-klein-4b");
+        click(cx, window, "ok");
+        wait(cx, window, &app, |app, _| {
+            app.removing.is_none() && app.installed.is_empty()
+        })
+        .await;
+        assert!(!flux.exists());
+        cx.read(|cx| assert!(app.read(cx).download_error.is_none()));
+        // It is still selected, but has to be downloaded to be used again.
+        assert!(shows(cx, window, "get-image/flux2-klein-4b"));
+        click(cx, window, "models-done");
+        assert!(shows(cx, window, "download-model"));
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    async fn models_fit_every_window(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open_with_images(cx, temp.path(), vec![MODELS, MODELS]).await;
+        open_models(cx, window);
+        wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
+        for (width, height, in_a_row) in [(1200., 800., true), (640., 400., false)] {
+            cx.simulate_window_resize(window.into(), size(px(width), px(height)));
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                for id in ["close-models", "models-done"] {
+                    let bounds = window.find(id).bounds();
+                    assert!(
+                        bounds.top() >= px(0.)
+                            && bounds.bottom() <= px(height)
+                            && bounds.right() <= px(width),
+                        "{id}: {bounds:?}"
+                    );
+                }
+                let [a, b] = ["model-a:latest", "model-b:7b"].map(|id| window.find(id).bounds());
+                assert_eq!(a.top() == b.top(), in_a_row, "{a:?} {b:?}");
+                assert!(a.left() >= px(0.) && b.right() <= px(width));
+            })
+            .unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -3506,7 +3762,9 @@ mod tests {
             window.render_frame(cx);
             let composer = window.find("composer").bounds();
             assert!(composer.right() <= px(640.) && composer.bottom() <= px(400.));
+            let picker = window.find("model-picker").bounds();
             for id in ["image-style", "image-shape", "edit-last", "send"] {
+                assert!(!window.find(id).bounds().intersects(&picker), "{id}");
                 let bounds = window.find(id).bounds();
                 assert!(
                     bounds.left() >= composer.left() && bounds.right() <= composer.right(),
