@@ -1,9 +1,11 @@
 mod app;
+mod images;
 mod markdown;
 mod ollama;
 mod store;
 mod theme;
 mod web;
+mod widgets;
 
 use gpui_kit::{component::TitleBar, *};
 
@@ -61,7 +63,7 @@ fn main() {
             ]);
 
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1160.), px(780.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(1200.), px(800.)), cx)),
                 window_min_size: Some(size(px(640.), px(400.))),
                 titlebar: Some(TitlebarOptions {
                     traffic_light_position: Some(point(px(13.), px(13.))),
@@ -80,6 +82,7 @@ fn main() {
                 cx.new(|cx| {
                     let mut app = ChatApp::new(store, ollama, window, cx);
                     app.find_exa(cx);
+                    app.find_studio();
                     app
                 })
             })

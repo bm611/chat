@@ -279,6 +279,7 @@ impl Ollama {
                 excerpt(&store::strip_thinking(answer)),
             ),
             searches: Vec::new(),
+            picture: None,
             stats: None,
         };
         let prompt = json!({ "role": prompt.role, "content": prompt.content });
@@ -376,7 +377,12 @@ fn request_messages(messages: &[Message], with_searches: bool) -> Vec<Value> {
                     .map(|search| tool_message(SEARCH_TOOL, describe(search))),
             );
         }
-        request.push(json!({ "role": message.role, "content": message.content }));
+        // A text model can't see a picture, but it should know there was one.
+        let content = match &message.picture {
+            Some(_) => "(An image made from the message above.)",
+            None => &message.content,
+        };
+        request.push(json!({ "role": message.role, "content": content }));
     }
     request
 }
@@ -501,6 +507,7 @@ pub mod tests {
             role: Role::User,
             content: "hi".into(),
             searches: Vec::new(),
+            picture: None,
             stats: None,
         };
         let mut reply = String::new();
@@ -598,6 +605,7 @@ pub mod tests {
             role: Role::Assistant,
             content: "hi".into(),
             searches: Vec::new(),
+            picture: None,
             stats: Some(ReplyStats::default()),
         };
         ollama.chat("m", &[message], None, |_| true).unwrap();
@@ -627,6 +635,7 @@ pub mod tests {
             role: Role::User,
             content: content.into(),
             searches: Vec::new(),
+            picture: None,
             stats: None,
         }
     }
@@ -681,6 +690,7 @@ pub mod tests {
             role: Role::Assistant,
             content: "1.101".into(),
             searches,
+            picture: None,
             stats: None,
         };
         let messages = [user("Rust?"), answer, user("Sure?")];

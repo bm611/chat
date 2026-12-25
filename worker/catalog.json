@@ -1,0 +1,148 @@
+[
+  {
+    "id": "flux2-klein-4b",
+    "name": "FLUX.2 Klein",
+    "lab": "Black Forest Labs",
+    "subtitle": "4B · 4-bit · Fast image generation",
+    "description": "A compact model for illustrations, photographs, and creative exploration. Recommended for Macs with 16 GB of memory or more.",
+    "badge": "Recommended",
+    "architecture": "flux2_klein_4b",
+    "defaultSteps": 4,
+    "supportsEditing": true,
+    "repo": "mlx-community/flux2-klein-4b-4bit",
+    "revision": "860e87183ceb29e39627c0612ebd66d8ea66e68c",
+    "sizeBytes": 4619700117,
+    "recommendedMemoryGB": 16,
+    "license": "Apache 2.0",
+    "files": [
+      {
+        "path": "text_encoder/0.safetensors",
+        "size": 2135435122,
+        "sha256": "c2d90b9bcb81b6f4205033e592af5117b13bda0e2ef1e4c5d910920d20102234"
+      },
+      {
+        "path": "text_encoder/1.safetensors",
+        "size": 127582140,
+        "sha256": "6f9fd41251913a84119daf7ddb3620f37f7ab65d1bcfdffcd33e858cb36774f7"
+      },
+      {
+        "path": "text_encoder/model.safetensors.index.json",
+        "size": 51369,
+        "sha256": null
+      },
+      {
+        "path": "tokenizer/chat_template.jinja",
+        "size": 4168,
+        "sha256": null
+      },
+      {
+        "path": "tokenizer/tokenizer.json",
+        "size": 11422650,
+        "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506"
+      },
+      {
+        "path": "tokenizer/tokenizer_config.json",
+        "size": 703,
+        "sha256": null
+      },
+      {
+        "path": "transformer/0.safetensors",
+        "size": 2145323732,
+        "sha256": "3a75fc123a9ceb583b0d0202cc37166da3e1fc0ac8cd4a430987ceaf8e845b27"
+      },
+      {
+        "path": "transformer/1.safetensors",
+        "size": 34727761,
+        "sha256": "06998c075c1d9543f17f1cc7ae7170c365cdb3c09a1f78056804a252bb168fd5"
+      },
+      {
+        "path": "transformer/model.safetensors.index.json",
+        "size": 26945,
+        "sha256": null
+      },
+      {
+        "path": "vae/0.safetensors",
+        "size": 165107943,
+        "sha256": "efd1802b013d6b17f30946574b1d23c89b8c8e8181876220c00089efac6a0a2c"
+      },
+      {
+        "path": "vae/model.safetensors.index.json",
+        "size": 17584,
+        "sha256": null
+      }
+    ]
+  },
+  {
+    "id": "z-image-turbo",
+    "name": "Z-Image Turbo",
+    "lab": "Alibaba Tongyi",
+    "subtitle": "6B · 4-bit · Photorealistic detail",
+    "description": "Tongyi's distilled model for lifelike photographs, natural skin and light, and crisp text in images.",
+    "badge": "Photoreal",
+    "architecture": "z_image_turbo",
+    "defaultSteps": 8,
+    "supportsEditing": false,
+    "repo": "mflux-community/z-image-turbo-mflux-q4",
+    "revision": "f427e257d8e6ffa03edd4d9ac554a05809da456c",
+    "sizeBytes": 5902983962,
+    "recommendedMemoryGB": 16,
+    "license": "Apache 2.0",
+    "files": [
+      {
+        "path": "text_encoder/0.safetensors",
+        "size": 2135435241,
+        "sha256": "ecf4b7e89098b92e79e8910ff6ddef8e7fbc1c5d6dffc930faf903bde06c9d07"
+      },
+      {
+        "path": "text_encoder/1.safetensors",
+        "size": 127582075,
+        "sha256": "8b32bbec7881a83ca6f9de71c131c20881447e31f1d46cebb2d3720591026be8"
+      },
+      {
+        "path": "text_encoder/model.safetensors.index.json",
+        "size": 51332,
+        "sha256": null
+      },
+      {
+        "path": "tokenizer/chat_template.jinja",
+        "size": 4168,
+        "sha256": null
+      },
+      {
+        "path": "tokenizer/tokenizer.json",
+        "size": 11422650,
+        "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506"
+      },
+      {
+        "path": "tokenizer/tokenizer_config.json",
+        "size": 692,
+        "sha256": null
+      },
+      {
+        "path": "transformer/0.safetensors",
+        "size": 2140225820,
+        "sha256": "6dd1c55ab672d2148171b13b9c6e719465aecf12743ccb6d97d5ee1978f7e9ba"
+      },
+      {
+        "path": "transformer/1.safetensors",
+        "size": 1323528823,
+        "sha256": "135062103c799495abe92f9966b163f39498b590a2244954679c0d709acb8b61"
+      },
+      {
+        "path": "transformer/model.safetensors.index.json",
+        "size": 61606,
+        "sha256": null
+      },
+      {
+        "path": "vae/0.safetensors",
+        "size": 164654177,
+        "sha256": "531f8197f218382e2f5d300bee1a0b42edbc50ad7f181e37e994b9d1ca471a58"
+      },
+      {
+        "path": "vae/model.safetensors.index.json",
+        "size": 17378,
+        "sha256": null
+      }
+    ]
+  }
+]

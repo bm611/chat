@@ -25,9 +25,41 @@ pub struct Message {
     /// What the model looked up on the web before answering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub searches: Vec<Search>,
+    /// What an image model made. Such a reply has no text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Picture>,
     /// Only on replies that ran to their end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<ReplyStats>,
+}
+
+impl Message {
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty() && self.picture.is_none()
+    }
+}
+
+/// A generated image, kept as a file of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// The name of its file; see [`Store::picture_path`].
+    pub file: String,
+    /// The model's name, as shown.
+    pub model: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+}
+
+impl Picture {
+    /// For example `FLUX.2 Klein · 1024 × 768 · 32s`.
+    pub fn label(&self) -> String {
+        let seconds = (self.duration_ms as f64 / 1000.).round();
+        format!(
+            "{} · {} × {} · {seconds}s",
+            self.model, self.width, self.height
+        )
+    }
 }
 
 /// A web search the model made, and what came of it.
@@ -136,9 +168,14 @@ impl Conversation {
             role,
             content,
             searches: Vec::new(),
+            picture: None,
             stats: None,
         });
         self.updated_at = now_millis();
+    }
+
+    pub fn pictures(&self) -> impl DoubleEndedIterator<Item = &Picture> {
+        self.messages.iter().filter_map(|m| m.picture.as_ref())
     }
 }
 
@@ -332,6 +369,31 @@ impl Store {
         }
     }
 
+    /// The image worker's folder, which has the pictures in `Images`.
+    pub fn studio_dir(&self) -> PathBuf {
+        self.dir.join("images")
+    }
+
+    pub fn picture_path(&self, picture: &Picture) -> PathBuf {
+        // Only ever a file in that folder, whatever a chat's file says.
+        let name = Path::new(&picture.file).file_name().unwrap_or_default();
+        self.studio_dir().join("Images").join(name)
+    }
+
+    /// Delete a chat's pictures, and the records the worker keeps with them.
+    pub fn delete_pictures(&self, conversation: &Conversation) {
+        for picture in conversation.pictures() {
+            let path = self.picture_path(picture);
+            for path in [path.with_extension("json"), path] {
+                if let Err(err) = fs::remove_file(&path)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    eprintln!("could not delete {}: {err}", path.display());
+                }
+            }
+        }
+    }
+
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
     }
@@ -461,6 +523,41 @@ mod tests {
         assert!(!chats[0].titled);
         assert_eq!(chats[0].messages[0].stats, None);
         assert!(chats[0].messages[0].searches.is_empty());
+    }
+
+    #[test]
+    fn deletes_only_a_chats_own_pictures() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("chats"));
+        let picture = |file: &str| Picture {
+            file: file.into(),
+            model: "FLUX.2 Klein".into(),
+            width: 1024,
+            height: 768,
+            duration_ms: 31_600,
+        };
+        let label = picture("a.png").label();
+        assert_eq!(label, "FLUX.2 Klein · 1024 × 768 · 32s");
+
+        let images = store.studio_dir().join("Images");
+        fs::create_dir_all(&images).unwrap();
+        let outside = temp.path().join("outside.png");
+        for path in ["a.png", "a.json", "b.png"].map(|name| images.join(name)) {
+            fs::write(path, "").unwrap();
+        }
+        fs::write(&outside, "").unwrap();
+
+        let mut chat = Conversation::new("Hi", "image/m".into());
+        for file in ["a.png", "gone.png", "../../../outside.png"] {
+            chat.push(Role::Assistant, String::new());
+            chat.messages.last_mut().unwrap().picture = Some(picture(file));
+        }
+        store.save(&chat).unwrap();
+        assert_eq!(store.load(), vec![chat.clone()]);
+
+        store.delete_pictures(&chat);
+        assert!(!images.join("a.png").exists() && !images.join("a.json").exists());
+        assert!(images.join("b.png").exists() && outside.exists());
     }
 
     #[test]
