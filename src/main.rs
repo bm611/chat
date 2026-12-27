@@ -1,9 +1,11 @@
 mod app;
+mod attach;
 mod images;
 mod markdown;
 mod ollama;
 mod store;
 mod theme;
+mod usage;
 mod web;
 mod widgets;
 
@@ -83,6 +85,7 @@ fn main() {
                     let mut app = ChatApp::new(store, ollama, window, cx);
                     app.find_exa(cx);
                     app.find_studio();
+                    app.watch_usage(cx);
                     app
                 })
             })

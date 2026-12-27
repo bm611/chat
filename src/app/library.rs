@@ -1,7 +1,5 @@
 //! The library: every picture from every chat, the newest first.
 
-use gpui_kit::component::tooltip::Tooltip;
-
 use super::*;
 use crate::store::make_thumbnail;
 

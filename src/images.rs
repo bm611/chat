@@ -20,6 +20,8 @@ use crate::store::Picture;
 
 const WORKER: &str = include_str!("../worker/worker.py");
 const CATALOG: &str = include_str!("../worker/catalog.json");
+/// How many attached images the worker takes at a time.
+pub const MAX_ATTACHED: usize = 3;
 const MAX_LOG_BYTES: u64 = 2_000_000;
 
 static MODELS: LazyLock<Vec<ImageModel>> =
@@ -199,6 +201,8 @@ pub struct ImageRequest {
     pub shape: Shape,
     /// The picture to change, rather than starting from nothing.
     pub edit: Option<Picture>,
+    /// Images to work from, which come before `edit`.
+    pub attached: Vec<PathBuf>,
 }
 
 /// How far along a request is.
@@ -432,19 +436,26 @@ impl Inner {
             "steps": request.model.default_steps,
         });
         // The worker only reads pictures from its own inputs folder.
-        let mut input = None;
-        if let Some(picture) = &request.edit {
+        let sources = match &request.edit {
+            Some(picture) if request.attached.is_empty() => {
+                vec![self.root.join("Images").join(&picture.file)]
+            }
+            _ => request.attached.clone(),
+        };
+        let mut copies = Vec::new();
+        if !sources.is_empty() {
             let inputs = self.root.join("Cache").join("Inputs");
             fs::create_dir_all(&inputs)?;
-            let copy = inputs.join(&picture.file);
-            fs::copy(self.root.join("Images").join(&picture.file), &copy)
-                .context("The picture to edit is missing")?;
-            message["images"] = json!([copy]);
-            input = Some(copy);
+            for source in &sources {
+                let copy = inputs.join(source.file_name().unwrap_or_default());
+                fs::copy(source, &copy).context("The picture to edit is missing")?;
+                copies.push(copy);
+            }
+            message["images"] = json!(copies);
         }
         let result = self.run(worker, job, message, on_progress);
-        if let Some(input) = input {
-            fs::remove_file(input).ok();
+        for copy in copies {
+            fs::remove_file(copy).ok();
         }
         let image = result?.context("The image worker sent no image")?;
         Ok(Picture {
@@ -662,6 +673,7 @@ done
             style: None,
             shape: Shape::Square,
             edit: None,
+            attached: Vec::new(),
         }
     }
 
@@ -753,6 +765,22 @@ done
         assert!(input.ends_with(&format!("Cache/Inputs/{}", first.file)));
         assert!(!Path::new(input).exists());
         assert_eq!(lines(&studio, "starts").len(), 1);
+
+        // Attached images are used instead.
+        let photos = ["a.jpg", "b.jpg"].map(|name| temp.path().join(name));
+        for photo in &photos {
+            fs::write(photo, "").unwrap();
+        }
+        let attached = ImageRequest {
+            edit: Some(first.clone()),
+            attached: photos.to_vec(),
+            ..request("make them blue")
+        };
+        generate(&studio, attached).unwrap();
+        let sent: Value = serde_json::from_str(&lines(&studio, "requests")[3]).unwrap();
+        let inputs = sent["images"].as_array().unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert!(inputs[1].as_str().unwrap().ends_with("Cache/Inputs/b.jpg"));
 
         studio.rest();
         generate(&studio, request("a dog")).unwrap();

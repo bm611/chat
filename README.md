@@ -68,6 +68,15 @@ To install it as a Mac app that Spotlight can find, run
 A chat is named after its first message until a reply finishes, when the chat's
 model is asked for a shorter title.
 
+Click **+** below the prompt to attach images, PDFs and text files, code
+included. Only models with vision can see images; any model can read the rest.
+What is sent of a PDF is its text, so pages that were scanned have to be attached
+as images. When files need more context than Ollama gives a model by default, the
+app asks for more, up to what the model has.
+
+The sidebar shows how much processor and memory the whole computer is using,
+Ollama and other apps included.
+
 Models that can use tools can also search the web, through
 [Exa](https://exa.ai). Set `EXA_API_KEY` to turn it on. The model decides when to
 search, and its search queries are sent to Exa; without a key nothing leaves
@@ -100,7 +109,8 @@ been used on the Mac, its models are shared rather than downloaded again.
 A shared model that is removed is gone from OpenPixel as well.
 
 Pick an image model and describe a picture. With FLUX.2 Klein, the next prompt
-changes that picture; switch off **Edit last image** to start a new one. The
+changes that picture; switch off **Edit last image** to start a new one, or
+attach up to three images of your own to work from. The
 image model leaves memory two minutes after its last use, or when a text model
 is asked something. **Library** in the sidebar shows the images of every chat, and
 clicking one opens its chat. Deleting a chat deletes its images.
@@ -125,7 +135,7 @@ clicking one opens its chat. Deleting a chat deletes its images.
   file is enough, even when the app is opened from Spotlight.
 - `CHAT_IMAGE_RUNTIME`: where `scripts/setup-images.sh` puts the Python runtime.
 - `CHAT_DATA_DIR`: where chats are kept, one JSON file each, with their images
-  in the `images` folder. On macOS the
+  in the `images` folder and copies of attached ones in `attachments`. On macOS the
   default is `~/Library/Application Support/chat/conversations`.
 
 ## Code
@@ -134,12 +144,14 @@ clicking one opens its chat. Deleting a chat deletes its images.
 - `src/markdown.rs`: how replies and code blocks are drawn
 - `src/app/picker.rs`, `src/app/models.rs`: the model picker, and the models in
   detail
+- `src/app/attachments.rs`, `src/attach.rs`: attached files, and reading them
 - `src/app/library.rs`: the images of every chat
 - `src/widgets.rs`: the logo, chips and buttons
 - `src/theme.rs`, `assets/theme-*.json`: fonts, and the light and dark colours
   the app switches between with the system
 - `src/ollama.rs`: the Ollama client
 - `src/web.rs`: web search
+- `src/usage.rs`: processor and memory use
 - `src/images.rs`: runs the image worker
 - `worker/`: the image worker, a copy of OpenPixel's with its model catalog
 - `src/store.rs`: chat history on disk

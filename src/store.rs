@@ -10,6 +10,8 @@ use anyhow::{Context as _, Result};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::attach::{Body, Draft};
+
 const MAX_TITLE_CHARS: usize = 60;
 /// In pixels, enough for a sharp tile in the library.
 const THUMBNAIL_SIZE: u32 = 360;
@@ -25,6 +27,9 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: String,
+    /// The files sent along with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     /// What the model looked up on the web before answering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub searches: Vec<Search>,
@@ -39,6 +44,34 @@ pub struct Message {
 impl Message {
     pub fn is_empty(&self) -> bool {
         self.content.is_empty() && self.picture.is_none()
+    }
+}
+
+/// A file that was sent with a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// What the file was called.
+    pub name: String,
+    #[serde(flatten)]
+    pub content: AttachmentContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentContent {
+    /// The name of the app's own copy; see [`attachment_path`].
+    Image(String),
+    /// All there is to a text file, or the text of a PDF.
+    Text(String),
+}
+
+impl Attachment {
+    /// The app's copy of it, if it is an image.
+    pub fn image(&self) -> Option<&str> {
+        match &self.content {
+            AttachmentContent::Image(file) => Some(file),
+            AttachmentContent::Text(_) => None,
+        }
     }
 }
 
@@ -170,6 +203,7 @@ impl Conversation {
         self.messages.push(Message {
             role,
             content,
+            attachments: Vec::new(),
             searches: Vec::new(),
             picture: None,
             stats: None,
@@ -203,6 +237,12 @@ pub fn make_thumbnail(picture: &Path, thumbnail: &Path) -> Result<()> {
     small.save_with_format(&draft, image::ImageFormat::Png)?;
     fs::rename(&draft, thumbnail)?;
     Ok(())
+}
+
+/// Where an attached image is. Only ever a file in `dir`, whatever a chat's
+/// file says.
+pub fn attachment_path(dir: &Path, file: &str) -> PathBuf {
+    dir.join(Path::new(file).file_name().unwrap_or_default())
 }
 
 fn title_from(message: &str) -> String {
@@ -412,8 +452,49 @@ impl Store {
             .join(name)
     }
 
-    /// Delete a chat's pictures, and the records the worker keeps with them.
-    pub fn delete_pictures(&self, conversation: &Conversation) {
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.dir.join("attachments")
+    }
+
+    /// Keep files that are about to be sent, with a copy of each image.
+    pub fn keep_attachments(&self, drafts: &[Draft]) -> Result<Vec<Attachment>> {
+        let dir = self.attachments_dir();
+        let now = Timestamp::now().as_nanosecond();
+        let keep = |(ix, draft): (usize, &Draft)| {
+            let content = match &draft.body {
+                Body::Text(text) => AttachmentContent::Text(text.clone()),
+                Body::Image(image) => {
+                    let extension = match image.format {
+                        gpui_kit::ImageFormat::Jpeg => "jpg",
+                        _ => "png",
+                    };
+                    let file = format!("{now}-{ix}.{extension}");
+                    fs::create_dir_all(&dir)
+                        .and_then(|_| fs::write(dir.join(&file), &image.bytes))
+                        .with_context(|| format!("could not keep “{}”", draft.name))?;
+                    AttachmentContent::Image(file)
+                }
+            };
+            Ok(Attachment {
+                name: draft.name.clone(),
+                content,
+            })
+        };
+        drafts.iter().enumerate().map(keep).collect()
+    }
+
+    /// Delete what a chat has outside its own file: attached images, pictures,
+    /// and the records the worker keeps with those.
+    pub fn delete_files(&self, conversation: &Conversation) {
+        let attachments = conversation.messages.iter().flat_map(|m| &m.attachments);
+        for file in attachments.filter_map(Attachment::image) {
+            let path = attachment_path(&self.attachments_dir(), file);
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("could not delete {}: {err}", path.display());
+            }
+        }
         for picture in conversation.pictures() {
             let path = self.picture_path(picture);
             let thumbnail = self.thumbnail_path(picture);
@@ -601,9 +682,52 @@ mod tests {
         store.save(&chat).unwrap();
         assert_eq!(store.load(), vec![chat.clone()]);
 
-        store.delete_pictures(&chat);
+        store.delete_files(&chat);
         assert!(!images.join("a.png").exists() && !images.join("a.json").exists());
         assert!(images.join("b.png").exists() && outside.exists());
+    }
+
+    #[test]
+    fn keeps_and_deletes_attachments() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("chats"));
+        let image = |bytes: &[u8]| {
+            let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, bytes.to_vec());
+            Body::Image(image.into())
+        };
+        let draft = |name: &str, body| Draft {
+            name: name.into(),
+            body,
+        };
+        // Two of the same name stay apart.
+        let drafts = [
+            draft("a.png", image(b"one")),
+            draft("a.png", image(b"two")),
+            draft("a.pdf", Body::Text("hi".into())),
+        ];
+        let mut chat = Conversation::new("Hi", "m".into());
+        chat.push(Role::User, String::new());
+        chat.messages[0].attachments = store.keep_attachments(&drafts).unwrap();
+        store.save(&chat).unwrap();
+        assert_eq!(store.load(), vec![chat.clone()]);
+
+        let files: Vec<_> = chat.messages[0]
+            .attachments
+            .iter()
+            .filter_map(Attachment::image)
+            .map(|file| attachment_path(&store.attachments_dir(), file))
+            .collect();
+        assert_eq!(files.len(), 2);
+        assert_eq!(fs::read(&files[1]).unwrap(), b"two");
+
+        let outside = temp.path().join("outside.png");
+        fs::write(&outside, "").unwrap();
+        chat.messages[0].attachments.push(Attachment {
+            name: "outside.png".into(),
+            content: AttachmentContent::Image("../../outside.png".into()),
+        });
+        store.delete_files(&chat);
+        assert!(files.iter().all(|file| !file.exists()) && outside.exists());
     }
 
     #[test]

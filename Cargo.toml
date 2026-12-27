@@ -35,8 +35,13 @@ futures = "0.3"
 dirs = "7.0.0"
 # Local calendar days, to group the history. Already a dependency of gpui-kit.
 jiff = "1.1.1"
-# Thumbnails. Already a dependency of gpui-kit too.
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Thumbnails and attached images. Already a dependency of gpui-kit too.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+# Attached files: the text of PDFs, and images as Ollama takes them.
+base64 = "0.22"
+pdf-extract = "0.12"
+# Processor and memory use. The version gpui-kit already depends on.
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 
 # Less debug info keeps dev builds quick to compile and link.
 [profile.dev]

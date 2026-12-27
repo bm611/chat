@@ -2,15 +2,17 @@
 
 use std::{
     io::{BufRead, BufReader},
+    path::Path,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    store::{self, Message, ReplyStats, Role, Search},
+    store::{self, AttachmentContent, Message, ReplyStats, Role, Search},
     web::Exa,
 };
 
@@ -24,6 +26,14 @@ const SEARCH_TOOL: &str = "web_search";
 /// once, before it has to answer.
 const MAX_SEARCH_ROUNDS: usize = 3;
 const MAX_SEARCHES_AT_ONCE: usize = 3;
+
+/// The least context Ollama gives a model, in tokens, unless it is asked for
+/// more. What doesn't fit is cut off without a word.
+const DEFAULT_CONTEXT: u64 = 4096;
+/// Room for a reply, and for what the estimate below gets wrong.
+const SPARE_CONTEXT: u64 = 2048;
+/// About as much as any model spends on one image.
+const IMAGE_TOKENS: u64 = 4000;
 
 /// What happens while a reply is written.
 pub enum ChatEvent {
@@ -85,6 +95,12 @@ impl ModelInfo {
 
     pub fn can_use_tools(&self) -> bool {
         self.can("tools")
+    }
+
+    /// Older versions of Ollama don't say what a model can do. It gets the
+    /// benefit of the doubt.
+    pub fn can_see(&self) -> bool {
+        self.capabilities.is_empty() || self.can("vision")
     }
 
     /// The day it was installed or last updated, for example `24 Dec 2026`.
@@ -192,15 +208,23 @@ impl Ollama {
     /// Send the conversation and pass each piece of the reply to `on_event`.
     /// Returning `false` from `on_event` hangs up, which stops the generation.
     /// With `exa`, the model can search the web before it answers; only pass it
-    /// for models that can use tools. Ends with how long the reply took.
+    /// for models that can use tools. `images` is the folder with the attached
+    /// images, or `None` for models that can't see. Ends with how long the
+    /// reply took.
     pub fn chat(
         &self,
         model: &str,
         messages: &[Message],
+        images: Option<&Path>,
         exa: Option<&Exa>,
         mut on_event: impl FnMut(ChatEvent) -> bool,
     ) -> Result<ReplyStats> {
-        let mut messages = request_messages(messages, exa.is_some());
+        let has_attachments = messages.iter().any(|m| !m.attachments.is_empty());
+        let mut messages = request_messages(messages, images, exa.is_some());
+        let context = match has_attachments {
+            true => self.context_for(model, &messages)?,
+            false => None,
+        };
         let mut stats = ReplyStats::default();
         let mut round = 0;
         loop {
@@ -209,6 +233,9 @@ impl Ollama {
             let mut request = json!({ "model": model, "messages": messages, "stream": true });
             if exa.is_some() {
                 request["tools"] = json!([search_tool()]);
+            }
+            if let Some(context) = context {
+                request["options"] = json!({ "num_ctx": context });
             }
 
             let mut reply = ChunkMessage::default();
@@ -268,31 +295,75 @@ impl Ollama {
         }
     }
 
+    /// How much context to ask for so that the messages fit, or `None` if any
+    /// amount will do. Fails if the model can't take in the last one at all.
+    fn context_for(&self, model: &str, messages: &[Value]) -> Result<Option<u64>> {
+        // A token is about four bytes of English, and fewer of most else.
+        let bytes = |m: &Value| m["content"].as_str().map_or(0, str::len) as u64;
+        let images = |m: &Value| m["images"].as_array().map_or(0, Vec::len) as u64;
+        let needed: u64 = messages
+            .iter()
+            .map(|m| bytes(m) / 3 + images(m) * IMAGE_TOKENS)
+            .sum::<u64>()
+            + SPARE_CONTEXT;
+        if needed <= DEFAULT_CONTEXT {
+            return Ok(None);
+        }
+        let most = self.describe(model)?.context_length.unwrap_or(u64::MAX);
+        if messages.last().is_some_and(|m| bytes(m) / 4 > most) {
+            bail!(
+                "The attached text is too long for this model, which takes in about {} words at \
+                 a time. Attach less, or pick a model with a larger context.",
+                most * 3 / 4
+            );
+        }
+        // Another size makes Ollama load the model again, so sizes are few and
+        // one that is large enough is kept.
+        let loaded = self.loaded_context(model).unwrap_or_default();
+        Ok(Some(needed.next_power_of_two().max(loaded).min(most)))
+    }
+
+    /// The context a model has right now, if it is in memory.
+    fn loaded_context(&self, model: &str) -> Option<u64> {
+        let url = format!("{}/api/ps", self.base_url);
+        let running: Value = self
+            .agent
+            .get(url)
+            .call()
+            .ok()?
+            .body_mut()
+            .read_json()
+            .ok()?;
+        let mut models = running["models"].as_array()?.iter();
+        models.find(|m| m["name"] == model)?["context_length"].as_u64()
+    }
+
     /// Ask for a short title for a chat that began with this exchange. It is
-    /// streamed so that `wanted` returning `false` can hang up.
+    /// streamed so that `wanted` returning `false` can hang up. With
+    /// `keep_context`, a model that was given more context keeps it, rather
+    /// than being loaded again.
     pub fn title(
         &self,
         model: &str,
         question: &str,
         answer: &str,
+        keep_context: bool,
         mut wanted: impl FnMut() -> bool,
     ) -> Result<String> {
         let excerpt = |text: &str| text.chars().take(TITLE_EXCERPT_CHARS).collect::<String>();
-        let prompt = Message {
-            role: Role::User,
-            // Small models echo a word count ("[4 words]"), so none is given.
-            content: format!(
-                "<chat>\nUser: {}\n\nAssistant: {}\n</chat>\n\n\
-                 Sum up what the user asked for as a short title, like a heading in a table of \
-                 contents. Use the language of the chat. Answer with the title alone.",
-                excerpt(question),
-                excerpt(&store::strip_thinking(answer)),
-            ),
-            searches: Vec::new(),
-            picture: None,
-            stats: None,
-        };
-        let prompt = json!({ "role": prompt.role, "content": prompt.content });
+        // Small models echo a word count ("[4 words]"), so none is given.
+        let content = format!(
+            "<chat>\nUser: {}\n\nAssistant: {}\n</chat>\n\n\
+             Sum up what the user asked for as a short title, like a heading in a table of \
+             contents. Use the language of the chat. Answer with the title alone.",
+            excerpt(question),
+            excerpt(&store::strip_thinking(answer)),
+        );
+        let prompt = json!({ "role": Role::User, "content": content });
+        let mut options = json!({ "temperature": 0.3, "num_predict": 1024 });
+        if keep_context && let Some(context) = self.loaded_context(model) {
+            options["num_ctx"] = json!(context);
+        }
         let mut title = String::new();
         self.stream(
             // Models without thinking accept `think: false`, and ones that
@@ -303,7 +374,7 @@ impl Ollama {
                 "messages": [prompt],
                 "stream": true,
                 "think": false,
-                "options": { "temperature": 0.3, "num_predict": 1024 },
+                "options": options,
             }),
             |chunk| {
                 title.push_str(&chunk.content);
@@ -360,7 +431,11 @@ impl Ollama {
 }
 
 /// The messages as Ollama takes them, without what is only kept for show.
-fn request_messages(messages: &[Message], with_searches: bool) -> Vec<Value> {
+fn request_messages(
+    messages: &[Message],
+    images: Option<&Path>,
+    with_searches: bool,
+) -> Vec<Value> {
     // Follow-up questions are mostly about the latest reply. What older ones
     // were based on would only crowd a small context.
     let latest = messages.iter().rposition(|m| m.role == Role::Assistant);
@@ -388,11 +463,37 @@ fn request_messages(messages: &[Message], with_searches: bool) -> Vec<Value> {
             );
         }
         // A text model can't see a picture, but it should know there was one.
-        let content = match &message.picture {
-            Some(_) => "(An image made from the message above.)",
-            None => &message.content,
+        let mut content = match &message.picture {
+            Some(_) => "(An image made from the message above.)".to_string(),
+            None => message.content.clone(),
         };
-        request.push(json!({ "role": message.role, "content": content }));
+        let mut seen = Vec::new();
+        let mut files = String::new();
+        for attachment in &message.attachments {
+            let name = attachment.name.replace('"', "'");
+            match &attachment.content {
+                AttachmentContent::Text(text) => {
+                    files.push_str(&format!("<file name=\"{name}\">\n{text}\n</file>\n\n"));
+                }
+                AttachmentContent::Image(file) => {
+                    let image = images
+                        .and_then(|dir| std::fs::read(store::attachment_path(dir, file)).ok());
+                    match image {
+                        Some(image) => seen.push(BASE64_STANDARD.encode(image)),
+                        None => files.push_str(&format!(
+                            "(An image was attached here, “{name}”, but you can't see it.)\n\n"
+                        )),
+                    }
+                }
+            }
+        }
+        // The question goes last, where models heed it most.
+        content.insert_str(0, &files);
+        let mut sent = json!({ "role": message.role, "content": content });
+        if !seen.is_empty() {
+            sent["images"] = json!(seen);
+        }
+        request.push(sent);
     }
     request
 }
@@ -465,6 +566,7 @@ fn base_url(host: &str) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::store::Attachment;
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
@@ -475,8 +577,14 @@ pub mod tests {
         r#"{"details":{"parameter_size":"1.7B"},"model_info":{"lfm3.block_count":24,"lfm3.context_length":262144}}"#,
     );
 
+    const RUNNING: (&str, &str) = (
+        "200 OK",
+        r#"{"models":[{"name":"big:latest","context_length":32768}]}"#,
+    );
+
     /// Serve `responses` in order, one per connection, and return the host.
-    /// Asking about a single model always works and doesn't use one up.
+    /// Asking about a single model, or which are in memory, always works and
+    /// doesn't use one up.
     pub fn serve(responses: Vec<(&'static str, &'static str)>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
@@ -486,6 +594,8 @@ pub mod tests {
                 let (stream, line, _) = accept_line(&listener);
                 if line.starts_with("POST /api/show ") {
                     respond(stream, FACTS);
+                } else if line.starts_with("GET /api/ps ") {
+                    respond(stream, RUNNING);
                 } else if let Some(response) = responses.next() {
                     respond(stream, response);
                 }
@@ -536,12 +646,13 @@ pub mod tests {
         let message = Message {
             role: Role::User,
             content: "hi".into(),
+            attachments: Vec::new(),
             searches: Vec::new(),
             picture: None,
             stats: None,
         };
         let mut reply = String::new();
-        let result = ollama.chat("m", &[message], None, |event| {
+        let result = ollama.chat("m", &[message], None, None, |event| {
             if let ChatEvent::Text(text) = event {
                 reply.push_str(&text);
             }
@@ -636,11 +747,12 @@ pub mod tests {
         let message = Message {
             role: Role::Assistant,
             content: "hi".into(),
+            attachments: Vec::new(),
             searches: Vec::new(),
             picture: None,
             stats: Some(ReplyStats::default()),
         };
-        ollama.chat("m", &[message], None, |_| true).unwrap();
+        ollama.chat("m", &[message], None, None, |_| true).unwrap();
         let request: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
         assert_eq!(
             request["messages"],
@@ -666,6 +778,7 @@ pub mod tests {
         Message {
             role: Role::User,
             content: content.into(),
+            attachments: Vec::new(),
             searches: Vec::new(),
             picture: None,
             stats: None,
@@ -690,7 +803,7 @@ pub mod tests {
             replies.into_iter().map(answer).collect::<Vec<Value>>()
         });
         let mut searches = Vec::new();
-        let result = ollama.chat("m", messages, Some(exa), |event| {
+        let result = ollama.chat("m", messages, None, Some(exa), |event| {
             if let ChatEvent::Searched(search) = event {
                 searches.push(search);
             }
@@ -721,6 +834,7 @@ pub mod tests {
         let answer = Message {
             role: Role::Assistant,
             content: "1.101".into(),
+            attachments: Vec::new(),
             searches,
             picture: None,
             stats: None,
@@ -755,6 +869,66 @@ pub mod tests {
         assert_eq!(searches.len(), MAX_SEARCH_ROUNDS);
         assert!(requests[3].get("tools").is_none());
         assert!(result.unwrap_err().to_string().contains("no answer"));
+    }
+
+    fn attached(name: &str, content: AttachmentContent) -> Attachment {
+        Attachment {
+            name: name.into(),
+            content,
+        }
+    }
+
+    #[test]
+    fn sends_attachments() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("1.png"), "pixels").unwrap();
+        let mut message = user("What is this?");
+        message.attachments = vec![
+            attached("a \"b\".txt", AttachmentContent::Text("hello".into())),
+            attached("cat.png", AttachmentContent::Image("1.png".into())),
+        ];
+        let messages = [message];
+
+        let sent = &request_messages(&messages, Some(temp.path()), false)[0];
+        assert_eq!(
+            sent["content"],
+            "<file name=\"a 'b'.txt\">\nhello\n</file>\n\nWhat is this?"
+        );
+        assert_eq!(sent["images"], json!(["cGl4ZWxz"]));
+
+        // A model that can't see is told so, as is one whose image is gone.
+        let elsewhere = temp.path().join("gone");
+        for images in [None, Some(&*elsewhere)] {
+            let sent = &request_messages(&messages, images, false)[0];
+            assert!(sent.get("images").is_none());
+            let content = sent["content"].as_str().unwrap();
+            assert!(content.contains("“cat.png”, but you can't see it"));
+            assert!(content.ends_with("What is this?"));
+        }
+    }
+
+    #[test]
+    fn asks_for_enough_context() {
+        // The last answer keeps the server around.
+        let ollama = Ollama::new(&serve(vec![ANSWER]));
+        let context = |model: &str, sizes: &[usize]| {
+            let message = |size: &usize| json!({ "content": "a".repeat(*size) });
+            let messages: Vec<_> = sizes.iter().map(message).collect();
+            ollama.context_for(model, &messages)
+        };
+        assert_eq!(context("m", &[3000]).unwrap(), None);
+        assert_eq!(context("m", &[30_000]).unwrap(), Some(16_384));
+        // One that is loaded with more keeps it.
+        assert_eq!(context("big:latest", &[30_000]).unwrap(), Some(32_768));
+        // Never more than the model has.
+        assert_eq!(context("m", &[900_000]).unwrap(), Some(262_144));
+        // Only the last message has to fit, as Ollama drops older ones.
+        assert_eq!(context("m", &[2_000_000, 9]).unwrap(), Some(262_144));
+        let err = context("m", &[9, 2_000_000]).unwrap_err().to_string();
+        assert!(err.contains("about 196608 words"), "{err}");
+
+        let image = json!({ "content": "", "images": ["x"] });
+        assert_eq!(ollama.context_for("m", &[image]).unwrap(), Some(8192));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The window: chat history on the left, the open conversation on the right.
 
+mod attachments;
 mod library;
 mod models;
 mod picker;
@@ -31,6 +32,7 @@ use gpui_kit::{
         progress::Progress as ProgressBar,
         scroll::ScrollableElement as _,
         spinner::Spinner,
+        tooltip::Tooltip,
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -41,11 +43,16 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use self::library::LibraryItem;
 use crate::{
     KEY_CONTEXT, NewChat, OpenSettings, SearchChats, StopGenerating, ToggleSidebar,
+    attach::Draft,
     images::{self, ImageModel, ImageRequest, Job, Progress, STYLES, Shape, Studio, Style},
     markdown,
     ollama::{ChatEvent, ModelFacts, ModelInfo, Ollama},
-    store::{Conversation, Picture, ReplyStats, Role, Search, Store, now_millis},
+    store::{
+        Attachment, Conversation, Picture, ReplyStats, Role, Search, Store, attachment_path,
+        now_millis,
+    },
     theme::{ACTIVE_ROW, BUBBLE, COMPOSER, DISPLAY_FONT, HOVERED_ROW, IDLE},
+    usage::{Meter, Usage},
     web::{self, Exa},
     widgets::{chip, icon_button, logo, main_button},
 };
@@ -84,6 +91,8 @@ const IMAGE_SETUP: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "#images");
 const IMAGES_NEEDED: &str = "Not set up yet. Making images takes a Mac with Apple Silicon, \
     ideally with 16 GB of memory or more, and a one-time setup of about 1.1 GB. \
     Reopen the app afterwards.";
+/// How often the processor and memory use in the sidebar is measured.
+const USAGE_INTERVAL: Duration = Duration::from_secs(2);
 /// How long an image model stays in memory after its last use.
 const STUDIO_REST: Duration = Duration::from_secs(120);
 
@@ -210,8 +219,16 @@ pub struct ChatApp {
     picker_focus: FocusHandle,
     models_scroll: ScrollHandle,
     input: Entity<TextareaState>,
+    /// The files that go with the next message.
+    drafts: Vec<Draft>,
+    /// Files being read. Dropping it leaves them out.
+    attaching: Option<Task<()>>,
+    /// Which files couldn't be attached, and why.
+    attach_error: Option<SharedString>,
     scroller: Entity<MessageScrollerState>,
     sidebar_open: bool,
+    /// How busy the computer is, once that has been measured.
+    usage: Option<Usage>,
     search_open: bool,
     search: Entity<InputState>,
     page: Page,
@@ -316,8 +333,12 @@ impl ChatApp {
             picker_focus: cx.focus_handle(),
             models_scroll: ScrollHandle::new(),
             input,
+            drafts: Vec::new(),
+            attaching: None,
+            attach_error: None,
             scroller,
             sidebar_open: true,
+            usage: None,
             search_open: false,
             search,
             page: Page::Chat,
@@ -362,6 +383,39 @@ impl ChatApp {
     /// Offer image models if `scripts/setup-images.sh` has been run.
     pub fn find_studio(&mut self) {
         self.studio = Studio::open(self.store.studio_dir());
+    }
+
+    /// Keep the processor and memory use in the sidebar up to date.
+    pub fn watch_usage(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut meter = Meter::start();
+            let mut pause = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
+            loop {
+                cx.background_executor().timer(pause).await;
+                pause = USAGE_INTERVAL;
+                match this.read_with(cx, |this, _| this.sidebar_open) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) => break,
+                }
+                let reading = cx.background_executor().spawn(async move {
+                    let usage = meter.read();
+                    (meter, usage)
+                });
+                let usage;
+                (meter, usage) = reading.await;
+                let updated = this.update(cx, |this, cx| {
+                    if this.usage != Some(usage) {
+                        this.usage = Some(usage);
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -466,7 +520,11 @@ impl ChatApp {
             && self
                 .image_model()
                 .is_none_or(|model| self.installed.contains(&model))
-            && !self.input.read(cx).value().trim().is_empty()
+            && self.attaching.is_none()
+            && self.attachment_problem().is_none()
+            // Files can speak for themselves, but not to an image model.
+            && (!self.input.read(cx).value().trim().is_empty()
+                || !self.drafts.is_empty() && self.image_model().is_none())
     }
 
     fn load_models(&mut self, cx: &mut Context<Self>) {
@@ -577,6 +635,15 @@ impl ChatApp {
         let Some(model) = self.selected.clone() else {
             return;
         };
+        let attachments = match self.store.keep_attachments(&self.drafts) {
+            Ok(attachments) => attachments,
+            Err(err) => {
+                self.attach_error = Some(format!("{err:#}").into());
+                return cx.notify();
+            }
+        };
+        self.drafts.clear();
+        self.attach_error = None;
         let text = self.input.read(cx).value().trim().to_string();
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -588,9 +655,18 @@ impl ChatApp {
             .and_then(|id| self.chats.iter().position(|chat| &chat.data.id == id));
         let mut chat = match existing {
             Some(ix) => self.chats.remove(ix),
-            None => Chat::new(Conversation::new(&text, model)),
+            None => {
+                let title = match attachments.first() {
+                    Some(file) if text.is_empty() => &file.name,
+                    _ => &text,
+                };
+                Chat::new(Conversation::new(title, model))
+            }
         };
         chat.data.push(Role::User, text);
+        if let Some(message) = chat.data.messages.last_mut() {
+            message.attachments = attachments;
+        }
         let id = chat.data.id.clone();
         self.chats.insert(0, chat);
         self.current = Some(id.clone());
@@ -622,13 +698,13 @@ impl ChatApp {
             .iter()
             .any(|info| info.name == model && info.can_use_tools());
         let exa = self.exa.clone().filter(|_| can_search);
+        let images = self.can_see(&model).then(|| self.store.attachments_dir());
 
         let (tx, mut rx) = mpsc::unbounded();
         std::thread::spawn(move || {
             // Sending fails once the reply task is dropped, which hangs up.
-            let result = ollama.chat(&model, &messages, exa.as_ref(), |event| {
-                tx.unbounded_send(ReplyEvent::Progress(event)).is_ok()
-            });
+            let on_event = |event| tx.unbounded_send(ReplyEvent::Progress(event)).is_ok();
+            let result = ollama.chat(&model, &messages, images.as_deref(), exa.as_ref(), on_event);
             tx.unbounded_send(ReplyEvent::Finished(result)).ok();
         });
 
@@ -676,6 +752,7 @@ impl ChatApp {
         let studio = self.studio.clone();
         let (shape, style) = (self.shape, self.style);
         let edit_last = self.edit_last && model.supports_editing;
+        let attachments_dir = self.store.attachments_dir();
         let Some(chat) = self.chat_mut(id) else {
             return;
         };
@@ -683,9 +760,14 @@ impl ChatApp {
             chat.error = Some("Image generation isn’t set up. Settings has the steps.".into());
             return cx.notify();
         };
-        let Some(prompt) = chat.data.messages.last().map(|m| m.content.clone()) else {
+        let Some(message) = chat.data.messages.last() else {
             return;
         };
+        let prompt = message.content.clone();
+        let attached = message.attachments.iter().filter_map(Attachment::image);
+        let attached = attached
+            .map(|file| attachment_path(&attachments_dir, file))
+            .collect();
         chat.error = None;
         chat.titling = None;
         let edit = chat.data.pictures().next_back().cloned();
@@ -695,6 +777,7 @@ impl ChatApp {
             style,
             shape,
             edit: edit.filter(|_| edit_last),
+            attached,
         };
         self.resting = None;
         self.save(id, cx);
@@ -948,20 +1031,28 @@ impl ChatApp {
             return;
         };
         let first = |role| {
-            let mut messages = chat.data.messages.iter();
-            messages
-                .find(|m| m.role == role && !m.content.is_empty())
-                .map(|m| m.content.clone())
+            chat.data.messages.iter().find_map(|m| {
+                let names: Vec<_> = m.attachments.iter().map(|file| &*file.name).collect();
+                match m.content.is_empty() {
+                    _ if m.role != role => None,
+                    false => Some(m.content.clone()),
+                    true if !names.is_empty() => Some(names.join(", ")),
+                    true => None,
+                }
+            })
         };
         let (Some(question), Some(answer)) = (first(Role::User), first(Role::Assistant)) else {
             return;
         };
         let model = chat.data.model.clone();
+        let has_attachments = chat.data.messages.iter().any(|m| !m.attachments.is_empty());
 
         let (tx, rx) = oneshot::channel();
         std::thread::spawn(move || {
             // The receiver goes with the task, which hangs up.
-            let result = ollama.title(&model, &question, &answer, || !tx.is_canceled());
+            let result = ollama.title(&model, &question, &answer, has_attachments, || {
+                !tx.is_canceled()
+            });
             tx.send(result).ok();
         });
 
@@ -1012,7 +1103,7 @@ impl ChatApp {
         }
         if let Some(ix) = self.chats.iter().position(|chat| chat.data.id == id) {
             let chat = self.chats.remove(ix);
-            self.store.delete_pictures(&chat.data);
+            self.store.delete_files(&chat.data);
             self.refresh_library(cx);
         }
         if self.current.as_deref() == Some(id) {
@@ -1312,6 +1403,7 @@ impl ChatApp {
                         .overflow_y_scrollbar(),
                 ),
             )
+            .children(self.usage.map(|usage| render_usage(usage, cx)))
             .child(
                 nav_row(
                     "open-settings",
@@ -1401,23 +1493,26 @@ impl ChatApp {
             Role::User => v_flex()
                 .items_end()
                 .gap(px(4.))
-                .child(
-                    div()
-                        .max_w(relative(0.8))
-                        .px(px(16.))
-                        .py(px(10.))
-                        .rounded(px(22.))
-                        .bg(BUBBLE.bg(cx))
-                        .child(SelectableText::new(id.clone(), message.content.clone())),
-                )
-                .child(
-                    h_flex().mr(px(-4.)).child(
-                        Clipboard::new(SharedString::from(format!("copy-{id}")))
-                            .xsmall()
-                            .tooltip("Copy")
-                            .value(message.content.clone()),
-                    ),
-                ),
+                .children(self.render_sent(&id, &message.attachments, cx))
+                .when(!message.content.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .max_w(relative(0.8))
+                            .px(px(16.))
+                            .py(px(10.))
+                            .rounded(px(22.))
+                            .bg(BUBBLE.bg(cx))
+                            .child(SelectableText::new(id.clone(), message.content.clone())),
+                    )
+                    .child(
+                        h_flex().mr(px(-4.)).child(
+                            Clipboard::new(SharedString::from(format!("copy-{id}")))
+                                .xsmall()
+                                .tooltip("Copy")
+                                .value(message.content.clone()),
+                        ),
+                    )
+                }),
             Role::Assistant => v_flex()
                 .px(px(8.))
                 .gap(px(12.))
@@ -2010,7 +2105,8 @@ impl ChatApp {
                 })
             });
         let mut options = vec![styles.into_any_element(), shapes.into_any_element()];
-        if self.editable_picture().is_some() {
+        // Attached images are what is changed, if there are any.
+        if self.editable_picture().is_some() && self.drafts.is_empty() {
             let edit = chip(
                 "edit-last",
                 LucideIcon::WandSparkles,
@@ -2121,9 +2217,11 @@ impl ChatApp {
                     .flex_grow(1.)
                     .max_w_full()
                     .flex_wrap()
+                    .items_center()
                     .gap(px(8.))
                     // Centred on the taller button beside them.
                     .pb(px(3.))
+                    .children(self.render_attach_button(cx))
                     .children(options),
             )
             .child(
@@ -2162,6 +2260,7 @@ impl ChatApp {
                             .border_1()
                             .border_color(COMPOSER.border(cx))
                             .bg(COMPOSER.bg(cx))
+                            .children(self.render_drafts(cx))
                             .child(
                                 Textarea::new(&self.input)
                                     .appearance(false)
@@ -2299,6 +2398,30 @@ fn nav_row(
         .child(label)
 }
 
+/// How busy the computer is, in one line.
+fn render_usage(usage: Usage, cx: &App) -> impl IntoElement + use<> {
+    let muted = cx.theme().muted_foreground;
+    let figure = |label: &'static str, value: String| {
+        h_flex()
+            .flex_shrink_0()
+            .gap(px(5.))
+            .child(div().text_color(muted).child(label))
+            .child(value)
+    };
+    h_flex()
+        .id("usage")
+        .test_support()
+        .flex_shrink_0()
+        .px(px(10.))
+        .justify_between()
+        .text_size(px(12.))
+        .child(figure("CPU", usage.cpu_label()))
+        .child(figure("Memory", usage.memory_label()))
+        .tooltip(|window, cx| {
+            Tooltip::new("In use on this computer, by all apps").build(window, cx)
+        })
+}
+
 /// The heading a conversation is listed under, going by calendar days.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DateGroup {
@@ -2348,7 +2471,10 @@ impl DateGroup {
 impl Render for ChatApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let placeholder = match self.image_model() {
-            Some(_) if self.edit_last && self.editable_picture().is_some() => {
+            Some(model)
+                if model.supports_editing && !self.drafts.is_empty()
+                    || self.edit_last && self.editable_picture().is_some() =>
+            {
                 "Describe how to change the image"
             }
             Some(_) => "Describe your image",
@@ -2869,6 +2995,28 @@ mod tests {
             let new_chat = window.find("header-new-chat").bounds();
             assert!(title.right() <= new_chat.left(), "{title:?} {new_chat:?}");
             assert!(new_chat.right() <= px(640.), "{new_chat:?}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn shows_usage_above_the_settings(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        assert!(!shows(cx, window, "usage"));
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.usage = Some(crate::usage::tests::BUSY);
+                cx.notify();
+            })
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let usage = window.find("usage").bounds();
+            let settings = window.find("open-settings").bounds();
+            assert!(usage.bottom() <= settings.top() && usage.right() <= px(250.));
+            assert!(settings.top() - usage.bottom() < px(12.));
         })
         .unwrap();
     }
@@ -3399,6 +3547,215 @@ mod tests {
             assert_eq!(pictures(app).len(), 3);
             assert!(app.edit_last);
         });
+    }
+
+    /// Click the button below the prompt, and choose `paths`.
+    async fn attach(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        app: &Entity<ChatApp>,
+        paths: Vec<std::path::PathBuf>,
+    ) {
+        click(cx, window, "attach");
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && options.multiple && !options.directories);
+            Some(paths)
+        });
+        cx.run_until_parked();
+        wait(cx, window, app, |app, _| app.attaching.is_none()).await;
+    }
+
+    const EYES: (&str, &str) = (
+        "200 OK",
+        r#"{"models":[{"name":"blind:latest","capabilities":["completion"]},{"name":"eyes:latest","capabilities":["completion","vision"]}]}"#,
+    );
+
+    #[gpui_kit::test]
+    async fn attaches_files_to_a_message(cx: &mut TestAppContext) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (requests, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Before the title, the app asks how much context the model has.
+            let running = ("200 OK", r#"{"models":[]}"#);
+            for response in [MODELS, REPLY, running, TITLE] {
+                let (stream, request) = accept(&listener);
+                requests.send(request).unwrap();
+                respond(stream, response);
+            }
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let files = vec![
+            file("plan.pdf", &crate::attach::tests::pdf("Revenue was 42")),
+            file("wrong.txt", b"not this one"),
+            file("a.zip", b"PK\0\0"),
+        ];
+        let data = temp.path().join("chats");
+        let (window, app) = open_at(cx, &data, &host);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        assert!(!shows(cx, window, "attachments"));
+
+        attach(cx, window, &app, files).await;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // One that can't be read doesn't keep the others out.
+            let error = app.read(cx).attach_error.clone().unwrap();
+            assert!(error.contains("a.zip") && !error.contains("plan.pdf"));
+            assert_eq!(app.read(cx).drafts.len(), 2);
+
+            // The button is in the bottom left corner, level with the send button.
+            let composer = window.find("composer").bounds();
+            let button = window.find("attach").bounds();
+            assert!(button.left() - composer.left() < px(16.), "{button:?}");
+            assert!(composer.bottom() - button.bottom() < px(20.), "{button:?}");
+            let send = window.find("send").bounds();
+            assert!((button.center().y - send.center().y).abs() <= px(1.));
+            let chip = window.find(("attachment", 0_usize)).bounds();
+            assert!(chip.top() >= composer.top() && chip.bottom() <= button.top());
+
+            window.click(("remove-attachment", 1_usize), cx);
+            window.render_frame(cx);
+            assert_eq!(app.read(cx).drafts[0].name, "plan.pdf");
+            assert_eq!(app.read(cx).drafts.len(), 1);
+            assert!(app.read(cx).attach_error.is_none());
+
+            // The prompt has the focus again, and a file is enough to send.
+            window.press("enter", cx);
+        })
+        .unwrap();
+        wait(cx, window, &app, |app, _| {
+            app.chats.first().is_some_and(|chat| chat.data.titled)
+        })
+        .await;
+
+        let requests: Vec<String> = received.iter().collect();
+        let sent: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
+        let content = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            content.contains("<file name=\"plan.pdf\">\nRevenue was 42"),
+            "{content}"
+        );
+        assert!(requests[3].contains("User: plan.pdf"), "{}", requests[3]);
+        let saved = Store::new(data).load();
+        assert_eq!(saved[0].messages[0].attachments[0].name, "plan.pdf");
+        assert!(cx.read(|cx| app.read(cx).drafts.is_empty()));
+        assert!(!shows(cx, window, "attachments"));
+        cx.update_window(window.into(), |_, window, _| {
+            let id = gpui_kit::SharedString::from(format!("sent-{}-0-0", saved[0].id));
+            assert!(window.try_find(id).is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn sends_images_only_to_models_that_see(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let photo = temp.path().join("cat.png");
+        image::RgbImage::new(64, 32).save(&photo).unwrap();
+        let data = temp.path().join("chats");
+        let (window, app) = open(cx, &data, vec![EYES, REPLY, TITLE]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+
+        attach(cx, window, &app, vec![photo]).await;
+        type_and_send(cx, window, "What is it?");
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(app.chats.is_empty());
+            let problem = app.attachment_problem().unwrap();
+            assert!(problem.starts_with("blind can’t see images"), "{problem}");
+        });
+
+        cx.update(|cx| app.update(cx, |app, _| app.selected = Some("eyes:latest".into())));
+        cx.update_window(window.into(), |_, window, cx| {
+            assert_eq!(app.read(cx).attachment_problem(), None);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        wait(cx, window, &app, settled).await;
+        let store = Store::new(data);
+        let chat = store.load().remove(0);
+        let file = chat.messages[0].attachments[0].image().unwrap();
+        let path = crate::store::attachment_path(&store.attachments_dir(), file);
+        assert_eq!(image::image_dimensions(&path).unwrap(), (64, 32));
+        let id = gpui_kit::SharedString::from(format!("sent-{}-0-0", chat.id));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(id).bounds().size, size(px(140.), px(140.)));
+            app.update(cx, |app, cx| app.delete_chat(&chat.id, window, cx));
+        })
+        .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[gpui_kit::test]
+    async fn attachments_fit_the_smallest_window(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..12)
+            .map(|ix| {
+                let path = temp
+                    .path()
+                    .join(format!("a file with a long name {ix}.txt"));
+                std::fs::write(&path, "hi").unwrap();
+                path
+            })
+            .collect();
+        let (window, app) = open(cx, &temp.path().join("chats"), vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        cx.simulate_window_resize(window.into(), size(px(640.), px(400.)));
+        attach(cx, window, &app, files).await;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(app.read(cx).drafts.len(), 12);
+            let composer = window.find("composer").bounds();
+            assert!(composer.top() >= px(44.) && composer.bottom() <= px(392.));
+            for id in ["attachments", "attach", "send"] {
+                let bounds = window.find(id).bounds();
+                assert!(
+                    bounds.left() >= composer.left()
+                        && bounds.right() <= composer.right()
+                        && bounds.bottom() <= composer.bottom(),
+                    "{id}: {bounds:?} {composer:?}"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    async fn makes_pictures_from_attached_images(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (photo, notes) = (temp.path().join("cat.png"), temp.path().join("notes.txt"));
+        image::RgbImage::new(64, 32).save(&photo).unwrap();
+        std::fs::write(&notes, "hi").unwrap();
+        let (window, app) = open_with_images(cx, temp.path(), vec![MODELS]).await;
+        pick(cx, window, &app, "image/z-image-turbo");
+        assert!(!shows(cx, window, "attach"));
+        pick(cx, window, &app, "image/flux2-klein-4b");
+
+        attach(cx, window, &app, vec![photo, notes]).await;
+        type_and_send(cx, window, "Make it blue");
+        cx.read(|cx| assert!(app.read(cx).chats.is_empty()));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("remove-attachment", 1_usize), cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        wait(cx, window, &app, settled).await;
+        cx.read(|cx| {
+            let chat = &app.read(cx).chats[0];
+            assert!(chat.error.is_none(), "{:?}", chat.error);
+            assert_eq!(pictures(app.read(cx)).len(), 1);
+        });
+        let request = &image_requests(temp.path())[0];
+        assert_eq!(request["images"].as_array().unwrap().len(), 1);
     }
 
     #[cfg(unix)]
