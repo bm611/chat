@@ -71,6 +71,36 @@ pub struct ModelDetails {
 }
 
 /// What Ollama only tells about one model at a time.
+/// A model that is loaded in Ollama's memory right now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct RunningModel {
+    pub name: String,
+    /// Its full size in bytes.
+    #[serde(default)]
+    pub size: u64,
+    /// How much of it is in VRAM (or unified memory on Apple Silicon).
+    #[serde(default)]
+    pub size_vram: u64,
+    #[serde(default)]
+    pub context_length: u64,
+}
+
+#[derive(Deserialize)]
+struct Running {
+    #[serde(default)]
+    models: Vec<RunningModel>,
+}
+
+/// Controls that shape a chat request without becoming part of the transcript.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatOptions {
+    pub system_prompt: String,
+    pub temperature: Option<f32>,
+    /// `Some(true)` turns extended thinking on, `Some(false)` off, and `None`
+    /// leaves it to the model.
+    pub thinking: Option<bool>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelFacts {
     pub parameter_size: String,
@@ -205,6 +235,42 @@ impl Ollama {
         })
     }
 
+    /// The models Ollama has loaded in memory, with how much each takes up.
+    pub fn running(&self) -> Result<Vec<RunningModel>> {
+        let mut response = self
+            .agent
+            .get(format!("{}/api/ps", self.base_url))
+            .call()
+            .map_err(|err| self.unreachable(err))?;
+        if !response.status().is_success() {
+            bail!("Ollama returned {}", response.status());
+        }
+        let running: Running = response
+            .body_mut()
+            .read_json()
+            .context("Ollama sent an unexpected list of loaded models")?;
+        Ok(running.models)
+    }
+
+    /// Unload a model from memory now, rather than letting it rest there.
+    pub fn unload(&self, model: &str) -> Result<()> {
+        let mut response = self
+            .agent
+            .post(format!("{}/api/generate", self.base_url))
+            .send_json(json!({ "model": model, "keep_alive": 0 }))
+            .map_err(|err| self.unreachable(err))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            let message = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| value["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("Ollama returned {status}"));
+            bail!(message);
+        }
+        Ok(())
+    }
+
     /// Send the conversation and pass each piece of the reply to `on_event`.
     /// Returning `false` from `on_event` hangs up, which stops the generation.
     /// With `exa`, the model can search the web before it answers; only pass it
@@ -217,10 +283,34 @@ impl Ollama {
         messages: &[Message],
         images: Option<&Path>,
         exa: Option<&Exa>,
+        on_event: impl FnMut(ChatEvent) -> bool,
+    ) -> Result<ReplyStats> {
+        self.chat_with(
+            model,
+            messages,
+            images,
+            exa,
+            &ChatOptions::default(),
+            on_event,
+        )
+    }
+
+    /// Like [`Self::chat`], with prompt options and a system prompt.
+    pub fn chat_with(
+        &self,
+        model: &str,
+        messages: &[Message],
+        images: Option<&Path>,
+        exa: Option<&Exa>,
+        options: &ChatOptions,
         mut on_event: impl FnMut(ChatEvent) -> bool,
     ) -> Result<ReplyStats> {
         let has_attachments = messages.iter().any(|m| !m.attachments.is_empty());
         let mut messages = request_messages(messages, images, exa.is_some());
+        let system = options.system_prompt.trim();
+        if !system.is_empty() {
+            messages.insert(0, json!({ "role": "system", "content": system }));
+        }
         let context = match has_attachments {
             true => self.context_for(model, &messages)?,
             false => None,
@@ -234,8 +324,20 @@ impl Ollama {
             if exa.is_some() {
                 request["tools"] = json!([search_tool()]);
             }
-            if let Some(context) = context {
-                request["options"] = json!({ "num_ctx": context });
+            if let Some(think) = options.thinking {
+                request["think"] = json!(think);
+            }
+            {
+                let mut settings = serde_json::Map::new();
+                if let Some(context) = context {
+                    settings.insert("num_ctx".into(), json!(context));
+                }
+                if let Some(temperature) = options.temperature {
+                    settings.insert("temperature".into(), json!(temperature));
+                }
+                if !settings.is_empty() {
+                    request["options"] = Value::Object(settings);
+                }
             }
 
             let mut reply = ChunkMessage::default();
@@ -650,6 +752,7 @@ pub mod tests {
             searches: Vec::new(),
             picture: None,
             stats: None,
+            model: None,
         };
         let mut reply = String::new();
         let result = ollama.chat("m", &[message], None, None, |event| {
@@ -730,6 +833,7 @@ pub mod tests {
             total_duration: 3,
             eval_count: 2,
             eval_duration: 1,
+            ..ReplyStats::default()
         };
         assert_eq!(result.unwrap(), expected);
         assert_eq!(reply, "Hello");
@@ -751,6 +855,7 @@ pub mod tests {
             searches: Vec::new(),
             picture: None,
             stats: Some(ReplyStats::default()),
+            model: None,
         };
         ollama.chat("m", &[message], None, None, |_| true).unwrap();
         let request: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
@@ -782,6 +887,7 @@ pub mod tests {
             searches: Vec::new(),
             picture: None,
             stats: None,
+            model: None,
         }
     }
 
@@ -838,6 +944,7 @@ pub mod tests {
             searches,
             picture: None,
             stats: None,
+            model: None,
         };
         let messages = [user("Rust?"), answer, user("Sure?")];
         let (requests, _, _) = chat_with(vec![ANSWER], &exa, &messages);
@@ -962,5 +1069,62 @@ pub mod tests {
             .models()
             .unwrap_err();
         assert!(err.to_string().starts_with("Can't reach Ollama at"));
+    }
+
+    #[test]
+    fn lists_loaded_models_and_unloads_them() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, first, _) = accept_line(&listener);
+            assert!(first.starts_with("GET /api/ps "), "{first}");
+            respond(
+                stream,
+                (
+                    "200 OK",
+                    r#"{"models":[{"name":"lfm3:latest","size":4300000000,"size_vram":4100000000,"context_length":32768}]}"#,
+                ),
+            );
+            let (stream, first, body) = accept_line(&listener);
+            assert!(first.starts_with("POST /api/generate "), "{first}");
+            respond(stream, ("200 OK", r#"{"done":true}"#));
+            body
+        });
+        let ollama = Ollama::new(&host);
+        let running = ollama.running().unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].name, "lfm3:latest");
+        assert_eq!(running[0].size_vram, 4_100_000_000);
+        assert_eq!(running[0].context_length, 32768);
+        ollama.unload("lfm3:latest").unwrap();
+        let body: Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+        assert_eq!(body["model"], "lfm3:latest");
+        assert_eq!(body["keep_alive"], 0);
+    }
+
+    #[test]
+    fn sends_prompt_options_and_system_prompt() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ollama = Ollama::new(&listener.local_addr().unwrap().to_string());
+        let server = std::thread::spawn(move || {
+            let (stream, request) = accept(&listener);
+            respond(stream, ("200 OK", "{\"done\":true}\n"));
+            request
+        });
+        let options = ChatOptions {
+            system_prompt: "Be brief.".into(),
+            temperature: Some(0.3),
+            thinking: Some(false),
+        };
+        ollama
+            .chat_with("m", &[user("Hello")], None, None, &options, |_| true)
+            .unwrap();
+        let request: Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+        assert_eq!(request["think"], false);
+        let temperature = request["options"]["temperature"].as_f64().unwrap();
+        assert!((temperature - 0.3).abs() < 1e-6, "{temperature}");
+        assert_eq!(request["messages"][0]["role"], "system");
+        assert_eq!(request["messages"][0]["content"], "Be brief.");
+        assert_eq!(request["messages"][1]["role"], "user");
     }
 }

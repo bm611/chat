@@ -34,6 +34,24 @@ impl Usage {
         let (whole, tenth) = (self.memory_used / 10, self.memory_used % 10);
         format!("{whole}.{tenth} / {} GB", self.memory_total)
     }
+
+    /// Processor use from 0 to 1.
+    pub fn cpu_ratio(&self) -> f32 {
+        (self.cpu as f32 / 100.).clamp(0., 1.)
+    }
+
+    /// Memory use from 0 to 1.
+    pub fn memory_ratio(&self) -> f32 {
+        if self.memory_total == 0 {
+            return 0.;
+        }
+        ((self.memory_used as f32 / 10.) / self.memory_total as f32).clamp(0., 1.)
+    }
+
+    /// Memory use in percent, rounded.
+    pub fn memory_percent(&self) -> u32 {
+        (self.memory_ratio() * 100.).round() as u32
+    }
 }
 
 pub struct Meter(System);
@@ -77,6 +95,12 @@ pub mod tests {
         assert_eq!(usage.memory_label(), "13.1 / 18 GB");
         assert_eq!(Usage::new(100.4, 0, gib).cpu_label(), "100%");
         assert_eq!(BUSY.memory_label(), "127.5 / 128 GB");
+        assert_eq!(usage.memory_percent(), 73);
+        assert!((usage.memory_ratio() - 13.1 / 18.).abs() < 0.001);
+        assert!((usage.cpu_ratio() - 0.16).abs() < 0.001);
+        assert_eq!(BUSY.memory_percent(), 100);
+        assert!((BUSY.memory_ratio() - 127.5 / 128.).abs() < 0.001);
+        assert_eq!(Usage::new(0., 0, 0).memory_ratio(), 0.);
     }
 
     #[test]

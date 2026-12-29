@@ -1,5 +1,7 @@
 //! Small pieces of the interface, in the style of OpenPixel.
 
+use std::time::Duration;
+
 use gpui_kit::{
     assets::IconName as LucideIcon,
     component::{
@@ -18,6 +20,9 @@ const LOGO: [f32; 9] = [0.25, 0.7, 0., 0.7, 1., 0.65, 0., 0.65, 0.25];
 
 /// Colors that tell models apart.
 const TINTS: [u32; 5] = [0x4285f4, 0x5bb974, 0xd96570, 0xe8a33d, 0x9b72cb];
+
+/// How long a button shows that it copied something.
+const COPIED_FOR: Duration = Duration::from_secs(2);
 
 pub fn logo(size: f32) -> impl IntoElement {
     pixels(size, BRAND, LOGO)
@@ -238,7 +243,13 @@ pub fn main_button(
     icon: LucideIcon,
     label: impl Into<SharedString>,
     enabled: bool,
+    cx: &App,
 ) -> Button {
+    let text = if enabled {
+        cx.theme().primary_foreground
+    } else {
+        cx.theme().muted_foreground
+    };
     Button::new(id)
         .map(|this| {
             if enabled {
@@ -253,7 +264,8 @@ pub fn main_button(
         .rounded(ButtonRounded::Size(px(19.)))
         .text_size(px(14.))
         .font_medium()
-        .icon(Icon::new(icon).size(px(16.)))
+        .text_color(text)
+        .icon(Icon::new(icon).size(px(16.)).text_color(text))
         .label(label)
 }
 
@@ -270,6 +282,62 @@ pub fn icon_button(id: impl Into<ElementId>, icon: LucideIcon, cx: &App) -> Butt
                 .size(px(16.))
                 .text_color(cx.theme().sidebar_foreground),
         )
+}
+
+/// Copies some text, and shows for a moment that it did. The kit's `Clipboard`
+/// can't be given a color, so it would stand out among a message's actions.
+#[derive(IntoElement)]
+pub struct CopyButton {
+    id: ElementId,
+    text: SharedString,
+}
+
+impl CopyButton {
+    pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+        }
+    }
+}
+
+impl RenderOnce for CopyButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Dropping the task, as another copy does, ends its countdown.
+        let reset = window.use_keyed_state(self.id.clone(), cx, |_, _| None::<Task<()>>);
+        let copied = reset.read(cx).is_some();
+        let (icon, tooltip) = if copied {
+            (LucideIcon::Check, "Copied")
+        } else {
+            (LucideIcon::Copy, "Copy")
+        };
+        let text = self.text;
+        Button::new(self.id)
+            .ghost()
+            .xsmall()
+            .icon(
+                Icon::new(icon)
+                    .size(px(14.))
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .tooltip(tooltip)
+            .accessibility_label(tooltip)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                reset.update(cx, |reset, cx| {
+                    *reset = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(COPIED_FOR).await;
+                        this.update(cx, |reset, cx| {
+                            *reset = None;
+                            cx.notify();
+                        })
+                        .ok();
+                    }));
+                    cx.notify();
+                });
+            })
+    }
 }
 
 #[cfg(test)]

@@ -36,8 +36,8 @@ impl Surface {
 
 /// What the user wrote.
 pub const BUBBLE: Surface = Surface {
-    light: (0xf0f4f9, 0xf0f4f9),
-    dark: (0x282a2c, 0x282a2c),
+    light: (0xeef3f9, 0xd3dbe6),
+    dark: (0x282a2c, 0x3a3d40),
 };
 pub const COMPOSER: Surface = Surface {
     light: (0xf0f4f9, 0xd7dee7),

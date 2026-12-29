@@ -79,7 +79,7 @@ impl ChatApp {
     }
 
     /// Read files on another thread, and add those that can be read.
-    fn attach_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(super) fn attach_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.attach_error = None;
         let (tx, rx) = oneshot::channel();
         std::thread::spawn(move || {
@@ -116,7 +116,7 @@ impl ChatApp {
     pub(super) fn render_attach_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         let tooltip = match self.image_model() {
             Some(_) => "Attach images to work from",
-            None => "Attach images, PDFs or text files",
+            None => "Attach files or images: PDFs, text, code or pictures",
         };
         self.takes_attachments().then(|| {
             icon_button("attach", LucideIcon::Plus, cx)

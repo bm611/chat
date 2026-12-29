@@ -28,6 +28,16 @@ impl ChatApp {
             (None, None) => "Select a model".into(),
         };
         let color = cx.theme().sidebar_foreground;
+        let (status, status_tip): (Hsla, &'static str) = if self.is_replying() {
+            (cx.theme().primary, "Generating a reply")
+        } else {
+            match self.models {
+                Models::Loading => (cx.theme().muted_foreground, "Connecting to Ollama"),
+                Models::Failed(_) => (cx.theme().danger, "Ollama isn’t connected"),
+                Models::Ready => (rgb(IDLE).into(), "Ready · running locally on this computer"),
+            }
+        };
+        let picker_tip: SharedString = format!("{name} · {status_tip}. Choose a model").into();
         let (app, content) = (cx.weak_entity(), cx.weak_entity());
         Popover::new("model-popover")
             .anchor(Anchor::BottomCenter)
@@ -43,7 +53,7 @@ impl ChatApp {
                     .h(px(32.))
                     .px(px(10.))
                     .rounded(ButtonRounded::Size(px(16.)))
-                    .tooltip("Choose a model")
+                    .tooltip(picker_tip)
                     .child(
                         h_flex()
                             .gap(px(6.))
@@ -51,6 +61,7 @@ impl ChatApp {
                             .text_size(px(13.))
                             .font_medium()
                             .text_color(color)
+                            .child(div().flex_shrink_0().size(px(7.)).rounded_full().bg(status))
                             .child(div().max_w(px(160.)).truncate().child(name))
                             .child(Icon::new(LucideIcon::ChevronDown).size(px(14.))),
                     ),

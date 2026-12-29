@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::attach::{Body, Draft};
 
 const MAX_TITLE_CHARS: usize = 60;
+/// A locally summarized title keeps to this many words before the char cap.
+const MAX_TITLE_WORDS: usize = 8;
 /// In pixels, enough for a sharp tile in the library.
 const THUMBNAIL_SIZE: u32 = 360;
 
@@ -39,6 +41,9 @@ pub struct Message {
     /// Only on replies that ran to their end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<ReplyStats>,
+    /// The model that wrote an assistant reply, as Ollama knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl Message {
@@ -133,6 +138,10 @@ impl Page {
 pub struct ReplyStats {
     /// The whole request, loading the model and reading the prompt included.
     pub total_duration: u64,
+    /// Loading the model into memory, if it had to be loaded.
+    pub load_duration: u64,
+    pub prompt_eval_count: u64,
+    pub prompt_eval_duration: u64,
     pub eval_count: u64,
     /// Only the time spent writing, which is what the speed goes by.
     pub eval_duration: u64,
@@ -141,6 +150,9 @@ pub struct ReplyStats {
 impl std::ops::AddAssign for ReplyStats {
     fn add_assign(&mut self, other: Self) {
         self.total_duration += other.total_duration;
+        self.load_duration += other.load_duration;
+        self.prompt_eval_count += other.prompt_eval_count;
+        self.prompt_eval_duration += other.prompt_eval_duration;
         self.eval_count += other.eval_count;
         self.eval_duration += other.eval_duration;
     }
@@ -167,6 +179,53 @@ impl ReplyStats {
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
+
+    /// The parts behind the label, for when someone wants the details.
+    pub fn breakdown(&self) -> Vec<(&'static str, String)> {
+        const SECOND: f64 = 1e9;
+        let duration = |nanos: u64| {
+            let seconds = nanos as f64 / SECOND;
+            if seconds < 59.95 {
+                format!("{seconds:.2}s")
+            } else {
+                let seconds = seconds.round() as u64;
+                format!("{}m {}s", seconds / 60, seconds % 60)
+            }
+        };
+        let mut rows = Vec::new();
+        if self.total_duration > 0 {
+            rows.push(("Total", duration(self.total_duration)));
+        }
+        if self.load_duration > 0 {
+            rows.push(("Model load", duration(self.load_duration)));
+        }
+        let ttft = self.load_duration + self.prompt_eval_duration;
+        if self.total_duration > 0 && ttft > 0 {
+            rows.push(("Time to first token", duration(ttft)));
+        }
+        if self.prompt_eval_count > 0 {
+            let time = (self.prompt_eval_duration > 0)
+                .then(|| format!(" · {}", duration(self.prompt_eval_duration)))
+                .unwrap_or_default();
+            rows.push((
+                "Prompt eval",
+                format!("{} tokens{time}", self.prompt_eval_count),
+            ));
+        }
+        if self.eval_count > 0 {
+            let speed = (self.eval_duration > 0).then(|| {
+                format!(
+                    " · {:.1} tok/s",
+                    self.eval_count as f64 / (self.eval_duration as f64 / SECOND)
+                )
+            });
+            rows.push((
+                "Output",
+                format!("{} tokens{}", self.eval_count, speed.unwrap_or_default()),
+            ));
+        }
+        rows
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +239,9 @@ pub struct Conversation {
     /// the first message, and another is asked for after the next reply.
     #[serde(default)]
     pub titled: bool,
+    /// Whether the chat is pinned above the dated history.
+    #[serde(default)]
+    pub pinned: bool,
     pub messages: Vec<Message>,
 }
 
@@ -195,6 +257,7 @@ impl Conversation {
             model,
             updated_at: now.as_millis() as u64,
             titled: false,
+            pinned: false,
             messages: Vec::new(),
         }
     }
@@ -207,8 +270,14 @@ impl Conversation {
             searches: Vec::new(),
             picture: None,
             stats: None,
+            model: None,
         });
         self.updated_at = now_millis();
+    }
+
+    /// The title as it should be shown, with any Markdown tokens removed.
+    pub fn display_title(&self) -> String {
+        sanitize_title(&self.title)
     }
 
     pub fn pictures(&self) -> impl DoubleEndedIterator<Item = &Picture> {
@@ -246,7 +315,14 @@ pub fn attachment_path(dir: &Path, file: &str) -> PathBuf {
 }
 
 fn title_from(message: &str) -> String {
-    cap_title(message.trim().lines().next().unwrap_or_default().trim())
+    let cleaned = strip_markdown(&strip_thinking(message));
+    let line = cleaned
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|line| line.chars().any(char::is_alphanumeric))
+        .unwrap_or_default();
+    let line = clean_title_line(&line);
+    cap_title(&summarize_prompt(&line))
 }
 
 fn cap_title(line: &str) -> String {
@@ -257,12 +333,267 @@ fn cap_title(line: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// A readable title with no Markdown formatting left in it. Models sometimes
+/// wrap a title in `**` or a heading, and older chats kept raw prompts.
+pub fn sanitize_title(text: &str) -> String {
+    let cleaned = strip_markdown(&strip_thinking(text));
+    let line = cleaned
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|line| line.chars().any(char::is_alphanumeric))
+        .unwrap_or_default();
+    cap_title(&clean_title_line(&line))
+}
+
+/// Remove the Markdown tokens models and people use in chat, keeping the
+/// words. Underscores inside words, like `snake_case`, are left alone.
+fn strip_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut line = line.trim();
+        // Block quotes and list bullets at the start.
+        while let Some(rest) = line.strip_prefix('>') {
+            line = rest.trim_start();
+        }
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+        {
+            line = rest.trim_start();
+        }
+        // Headings: `# ` up to `###### `.
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && line.chars().nth(hashes).is_some_and(char::is_whitespace) {
+            line = line[hashes..].trim_start();
+        }
+        let line = strip_links(line);
+        let mut cleaned = String::with_capacity(line.len());
+        let chars: Vec<char> = line.chars().collect();
+        let mut ix = 0;
+        while ix < chars.len() {
+            let rest = &chars[ix..];
+            if rest.starts_with(&['*', '*'])
+                || rest.starts_with(&['_', '_'])
+                || rest.starts_with(&['~', '~'])
+            {
+                ix += 2;
+                continue;
+            }
+            match chars[ix] {
+                '`' | '*' => ix += 1,
+                _ => {
+                    cleaned.push(chars[ix]);
+                    ix += 1;
+                }
+            }
+        }
+        // Strip emphasis underscores only at word edges, not inside snake_case.
+        let cleaned = strip_edge_underscores(&cleaned);
+        out.push_str(&cleaned);
+        out.push('\n');
+    }
+    out.trim().to_string()
+}
+
+/// Turn `[label](url)` and `![alt](url)` into `label` and `alt`.
+fn strip_links(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut ix = 0;
+    while ix < chars.len() {
+        if chars[ix] == '[' {
+            if let Some(close) = chars[ix + 1..].iter().position(|c| *c == ']') {
+                let close = ix + 1 + close;
+                if chars.get(close + 1) == Some(&'(') {
+                    if let Some(end) = chars[close + 2..].iter().position(|c| *c == ')') {
+                        out.extend(&chars[ix + 1..close]);
+                        ix = close + 2 + end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[ix]);
+        ix += 1;
+    }
+    out
+}
+
+fn strip_edge_underscores(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_inclusive(char::is_whitespace) {
+        let is_space = word.chars().last().is_some_and(char::is_whitespace);
+        let (core, space) = if is_space {
+            let mut chars = word.chars();
+            chars.next_back();
+            (chars.as_str(), true)
+        } else {
+            (word, false)
+        };
+        let trimmed = core.trim_matches('_');
+        out.push_str(trimmed);
+        if space {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// Make a short topic title from a prompt locally, before the model names the
+/// chat, and for chats the model never got to name.
+fn summarize_prompt(line: &str) -> String {
+    let mut line = line
+        .trim()
+        .trim_matches(|c: char| c == '…' || c == '.')
+        .trim();
+    let trimmed = line
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    let greeting = [
+        "hi",
+        "hi there",
+        "hello",
+        "hello there",
+        "hey",
+        "hey there",
+        "hiya",
+        "yo",
+        "greetings",
+        "good morning",
+        "good afternoon",
+        "good evening",
+    ];
+    if greeting.contains(&trimmed.as_str()) {
+        return "Greeting".to_string();
+    }
+    if matches!(
+        trimmed.as_str(),
+        "thanks" | "thank you" | "thanks!" | "cheers"
+    ) {
+        return "Thanks".to_string();
+    }
+    // Drop the way people ask for something, leaving what it is about.
+    const PREFIXES: [&str; 46] = [
+        "please help me ",
+        "can you please ",
+        "could you please ",
+        "would you please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "i would like you to ",
+        "i'd like you to ",
+        "i want you to ",
+        "i would like to ",
+        "i'd like to ",
+        "help me ",
+        "generate an image of ",
+        "generate a picture of ",
+        "generate a photo of ",
+        "generate an image ",
+        "generate a picture ",
+        "generate a photo ",
+        "create an image of ",
+        "create a picture of ",
+        "create a photo of ",
+        "create an image ",
+        "create a picture ",
+        "create a photo ",
+        "make an image of ",
+        "make a picture of ",
+        "make a photo of ",
+        "make an image ",
+        "make a picture ",
+        "make a photo ",
+        "draw me a picture of ",
+        "draw me an image of ",
+        "draw a picture of ",
+        "draw an image of ",
+        "draw a photo of ",
+        "draw a ",
+        "draw ",
+        "show me a picture of ",
+        "show me an image of ",
+        "show me ",
+        "picture of ",
+        "image of ",
+        "photo of ",
+        "a picture of ",
+        "an image of ",
+    ];
+    let lower = line.to_lowercase();
+    let mut asked_for = false;
+    for prefix in PREFIXES {
+        if lower.starts_with(prefix) {
+            line = line[prefix.len()..].trim_start();
+            asked_for = true;
+            break;
+        }
+    }
+    let lower = line.to_lowercase();
+    for prefix in [
+        "please ",
+        "generate ",
+        "create ",
+        "make ",
+        "write a ",
+        "write an ",
+        "write ",
+    ] {
+        if lower.starts_with(prefix) {
+            line = line[prefix.len()..].trim_start();
+            asked_for = true;
+            break;
+        }
+    }
+    if asked_for {
+        let lower = line.to_lowercase();
+        for article in ["a ", "an ", "the "] {
+            if lower.starts_with(article) {
+                line = line[article.len()..].trim_start();
+                break;
+            }
+        }
+    }
+    // Keep the title to a few words rather than the whole prompt.
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut end = words.len().min(MAX_TITLE_WORDS);
+    const TRAILING: [&str; 18] = [
+        "in", "on", "at", "with", "of", "for", "and", "or", "to", "from", "by", "a", "an", "the",
+        "that", "which", "who", "where",
+    ];
+    while end > 1
+        && TRAILING.contains(
+            &words[end - 1]
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+                .as_str(),
+        )
+    {
+        end -= 1;
+    }
+    let summary = words[..end].join(" ");
+    let summary = summary
+        .trim_matches(|c: char| c == '.' || c == '…' || c == ',' || c == ';' || c == ':')
+        .trim();
+    let mut chars = summary.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {
+            first.to_ascii_uppercase().to_string() + chars.as_str()
+        }
+        Some(first) => first.to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 /// Cut a model's answer down to a bare title. Models add reasoning, quotes and
 /// markdown even when asked not to. `None` if no title is left.
 pub fn clean_title(answer: &str) -> Option<String> {
-    strip_thinking(answer)
+    let cleaned = strip_markdown(&strip_thinking(answer));
+    cleaned
         .lines()
-        .map(clean_title_line)
+        .map(|line| clean_title_line(&line.split_whitespace().collect::<Vec<_>>().join(" ")))
         .find(|line| line.chars().any(char::is_alphanumeric))
         .map(|line| cap_title(&line))
 }
@@ -336,11 +667,21 @@ fn clean_title_line(line: &str) -> String {
 }
 
 /// Preferences saved next to the chats.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Where Ollama listens. Empty falls back to `OLLAMA_HOST` or the default.
     pub ollama_host: String,
+    /// Sampling temperature, if it was changed from the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Whether extended thinking is on (`Some(true)`), off (`Some(false)`), or
+    /// left to the model (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
+    /// Instructions that go ahead of every chat.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub system_prompt: String,
 }
 
 pub struct Store {
@@ -383,7 +724,14 @@ impl Store {
                     .ok()
             })
             .collect();
-        conversations.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+        for chat in &mut conversations {
+            let clean = chat.display_title();
+            if clean != chat.title {
+                chat.title = clean;
+            }
+        }
+        conversations
+            .sort_by_key(|c| (std::cmp::Reverse(c.pinned), std::cmp::Reverse(c.updated_at)));
         conversations
     }
 
@@ -565,6 +913,7 @@ mod tests {
         store.save(&chat).unwrap();
         let settings = Settings {
             ollama_host: "box.local:11434".into(),
+            ..Settings::default()
         };
         store.save_settings(&settings).unwrap();
         assert_eq!(store.load_settings(), settings);
@@ -588,6 +937,7 @@ mod tests {
                 total_duration,
                 eval_count,
                 eval_duration,
+                ..ReplyStats::default()
             };
             stats.label()
         };
@@ -749,9 +1099,88 @@ mod tests {
 
     #[test]
     fn titles_use_a_short_first_line() {
-        assert_eq!(title_from("  \n hello \nworld"), "hello");
+        assert_eq!(title_from("  \n hello \nworld"), "Greeting");
         let title = title_from(&"é".repeat(200));
         assert_eq!(title.chars().count(), MAX_TITLE_CHARS + 1);
         assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn summarizes_prompts_and_strips_markdown_titles() {
+        for (prompt, title) in [
+            ("hi", "Greeting"),
+            ("Hello!", "Greeting"),
+            ("Thanks!", "Thanks"),
+            ("generate monkey image", "Monkey image"),
+            (
+                "Generate an image of an old British man with grey hair in a park",
+                "Old British man with grey hair",
+            ),
+            ("picture of dolomites in summer", "Dolomites in summer"),
+            (
+                "Reverse a Binary Tree in Rust",
+                "Reverse a Binary Tree in Rust",
+            ),
+            ("# Heading\nbody text", "Heading"),
+            (
+                "**I'm an LFM (Liquid Foundation Model)**",
+                "I'm an LFM (Liquid Foundation Model)",
+            ),
+            ("[Docs](https://example.com) **bold**", "Docs bold"),
+        ] {
+            assert_eq!(title_from(prompt), title, "{prompt:?}");
+        }
+        assert_eq!(sanitize_title("**I'm an LFM**"), "I'm an LFM");
+        assert_eq!(sanitize_title("## `Code` *review*"), "Code review");
+        assert_eq!(sanitize_title("snake_case stays"), "snake_case stays");
+        assert_eq!(sanitize_title(""), "");
+    }
+
+    #[test]
+    fn breaks_reply_stats_into_parts() {
+        let stats = ReplyStats {
+            total_duration: 19_300_000_000,
+            load_duration: 1_200_000_000,
+            prompt_eval_count: 12,
+            prompt_eval_duration: 400_000_000,
+            eval_count: 100,
+            eval_duration: 2_000_000_000,
+        };
+        let rows = stats.breakdown();
+        let value = |label: &str| {
+            rows.iter()
+                .find(|(name, _)| *name == label)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("Total"), Some("19.30s"));
+        assert_eq!(value("Model load"), Some("1.20s"));
+        assert_eq!(value("Time to first token"), Some("1.60s"));
+        assert_eq!(value("Prompt eval"), Some("12 tokens · 0.40s"));
+        assert_eq!(value("Output"), Some("100 tokens · 50.0 tok/s"));
+    }
+
+    #[test]
+    fn pinned_chats_stay_at_the_top() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().to_path_buf());
+        let mut old = Conversation::new("Old", "m".into());
+        old.updated_at = 1;
+        old.pinned = true;
+        let mut new = Conversation::new("New", "m".into());
+        new.updated_at = 2;
+        store.save(&old).unwrap();
+        store.save(&new).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded, vec![old, new]);
+
+        let mut chat = Conversation::new("Legacy", "m".into());
+        chat.title = "**markdown** title".into();
+        store.save(&chat).unwrap();
+        let loaded = store.load();
+        let legacy = loaded
+            .iter()
+            .find(|chat| chat.title == "markdown title")
+            .expect("the raw Markdown title was cleaned");
+        assert_eq!(legacy.title, "markdown title");
     }
 }
