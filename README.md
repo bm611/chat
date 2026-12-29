@@ -1,7 +1,7 @@
 # Chat
 
-A small desktop app for chatting with local [Ollama](https://ollama.com) models
-and making images, built with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com).
+A small desktop app for chatting with local [Ollama](https://ollama.com) models,
+or [cloud ones](#cloud-models), and making images, built with [GPUI](https://gpui.rs) and [GPUI Kit](https://gpui-kit.com).
 
 ![A chat with a local model](assets/screenshot.png)
 
@@ -74,13 +74,32 @@ What is sent of a PDF is its text, so pages that were scanned have to be attache
 as images. When files need more context than Ollama gives a model by default, the
 app asks for more, up to what the model has.
 
-The sidebar shows how much processor and memory the whole computer is using,
-Ollama and other apps included.
+The ring beside **Settings** shows how much memory the whole computer is using,
+Ollama and other apps included. Click it for the processor too, and to unload
+models. How much of a model's context a chat takes up is in the prompt settings,
+and below the prompt once it is half full.
 
 Models that can use tools can also search the web, through
 [Exa](https://exa.ai). Set `EXA_API_KEY` to turn it on. The model decides when to
-search, and its search queries are sent to Exa; without a key nothing leaves
-your Ollama host.
+search, and its search queries are sent to Exa. The pages it found are listed below
+the reply, the ones it links to first, and the line above shows what it searched for.
+Sites are only contacted when you open them. With an Ollama model and without
+a key for Exa, chats don't leave your Ollama host.
+
+## Cloud models
+
+Models served by [Together AI](https://www.together.ai) can be used beside the
+ones in Ollama, or without it. Add an API key under **Settings**, with the gear on
+its card, or set `TOGETHER_API_KEY`, then pick a model as usual. Which ones are offered can
+be changed there too, as can the endpoint, to use another service with an
+OpenAI-compatible API. `TOGETHER_API_KEY` is only ever sent to Together AI.
+
+A chat only goes to the cloud when you pick a cloud model for it. Its messages,
+the text of its attached files and any web search results are then sent to the
+provider, which may charge for them. Images can't be sent to cloud models yet.
+
+A key typed into the app is kept as plain text in `settings.json`, next to the
+chats. The switch on its card hides cloud models without removing the key.
 
 ## Images
 
@@ -133,6 +152,8 @@ clicking one opens its chat. Deleting a chat deletes its images.
 - `OLLAMA_HOST`: where Ollama listens, `127.0.0.1:11434` by default. Plain HTTP only.
 - `EXA_API_KEY`: the key for web search. Exporting it from your shell's startup
   file is enough, even when the app is opened from Spotlight.
+- `TOGETHER_API_KEY`: the key for cloud models from Together AI, found the same
+  way. A key saved under **Settings** goes first.
 - `CHAT_IMAGE_RUNTIME`: where `scripts/setup-images.sh` puts the Python runtime.
 - `CHAT_DATA_DIR`: where chats are kept, one JSON file each, with their images
   in the `images` folder and copies of attached ones in `attachments`. On macOS the
@@ -146,6 +167,7 @@ clicking one opens its chat. Deleting a chat deletes its images.
   detail
 - `src/app/attachments.rs`, `src/attach.rs`: attached files, and reading them
 - `src/app/library.rs`: the images of every chat
+- `src/app/sources.rs`: the web searches and sources of a reply
 - `src/widgets.rs`: the logo, chips and buttons
 - `src/theme.rs`, `assets/theme-*.json`: fonts, and the light and dark colours
   the app switches between with the system

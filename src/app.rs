@@ -4,10 +4,15 @@ mod attachments;
 mod library;
 mod models;
 mod picker;
+mod settings;
+mod sources;
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
+    future::poll_fn,
     path::PathBuf,
+    rc::Rc,
     time::Duration,
 };
 
@@ -32,7 +37,7 @@ use gpui_kit::{
         popover::Popover,
         progress::{Progress as ProgressBar, ProgressCircle},
         scroll::ScrollableElement as _,
-        spinner::Spinner,
+        switch::Switch,
         tooltip::Tooltip,
         v_flex,
     },
@@ -41,13 +46,14 @@ use gpui_kit::{
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
-use self::library::LibraryItem;
+use self::{library::LibraryItem, settings::Provider};
 use crate::{
     KEY_CONTEXT, NewChat, OpenSettings, SearchChats, StopGenerating, ToggleSidebar,
     attach::{Body, Draft},
     images::{self, ImageModel, ImageRequest, Job, Progress, STYLES, Shape, Studio, Style},
     markdown,
     ollama::{ChatEvent, ChatOptions, ModelFacts, ModelInfo, Ollama, RunningModel},
+    providers::{self, Cloud, Together},
     store::{
         Attachment, Conversation, Picture, ReplyStats, Role, Search, Store, attachment_path,
         now_millis, sanitize_title,
@@ -55,7 +61,7 @@ use crate::{
     theme::{ACTIVE_ROW, BUBBLE, COMPOSER, DISPLAY_FONT, HOVERED_ROW, IDLE},
     usage::{Meter, Usage},
     web::{self, Exa},
-    widgets::{CopyButton, chip, icon_button, logo, main_button},
+    widgets::{CopyButton, Pulse, Waiting, chip, icon_button, logo, main_button, round_button},
 };
 
 const CONTENT_WIDTH: Pixels = px(768.);
@@ -100,6 +106,8 @@ const USAGE_INTERVAL: Duration = Duration::from_secs(2);
 const STUDIO_REST: Duration = Duration::from_secs(120);
 /// What Ollama gives a model when no context size is asked for.
 const DEFAULT_CONTEXT: u64 = 4096;
+/// How full the context is, in percent, before the prompt says so.
+const CONTEXT_SHOWN_FROM: f32 = 50.;
 /// About as much as a model spends on one image.
 const IMAGE_TOKENS: u64 = 4000;
 /// A narrow window than this has room for one card in a row.
@@ -109,9 +117,9 @@ const USAGE_POPOVER_WIDTH: Pixels = px(252.);
 struct Chat {
     data: Conversation,
     /// The reply being streamed. Dropping it stops the generation.
-    reply: Option<Task<()>>,
+    reply: Option<Reply>,
     /// What the reply is searching the web for right now.
-    searching: Option<SharedString>,
+    searching: Vec<SharedString>,
     /// The picture being made, when the reply is one.
     drawing: Option<Drawing>,
     /// The title being written. Dropping it cancels the request.
@@ -124,12 +132,20 @@ impl Chat {
         Self {
             data,
             reply: None,
-            searching: None,
+            searching: Vec::new(),
             drawing: None,
             titling: None,
             error: None,
         }
     }
+}
+
+type ReplyEvents = Rc<RefCell<mpsc::UnboundedReceiver<ReplyEvent>>>;
+
+struct Reply {
+    _task: Task<()>,
+    /// What the task is yet to handle. Not for pictures.
+    events: Option<ReplyEvents>,
 }
 
 enum ReplyEvent {
@@ -170,6 +186,17 @@ enum SettingsStatus {
 /// A model's name as shown. Ollama's default tag says nothing, so it is left
 /// out, and some models are better known by another name.
 fn display_name(name: &str) -> String {
+    // Cloud models go by `org/model`; the model's own name is the useful part.
+    // Ollama's always have a tag, and keep whose they are, as people publish
+    // their own versions under the same name.
+    if !name.contains(':')
+        && let Some((org, model)) = name.split_once('/')
+        && !org.is_empty()
+        && !org.contains('.')
+        && !model.is_empty()
+    {
+        return model.to_string();
+    }
     let name = name.strip_suffix(":latest").unwrap_or(name);
     let (model, tag) = name.split_once(':').unwrap_or((name, ""));
     let known = match model {
@@ -213,8 +240,12 @@ pub struct ChatApp {
     /// The open chat, or `None` for a new one that has no messages yet.
     current: Option<String>,
     models: Models,
-    /// The models Ollama has.
+    /// The models Ollama has, without the cloud's.
+    local_models: Vec<ModelInfo>,
+    /// Every chat model there is: Ollama's, then the cloud's.
     model_list: Vec<ModelInfo>,
+    /// Cloud provider settings, as saved or as last typed.
+    together: Together,
     /// The request for models in flight. Dropping it ignores the answer.
     models_request: Option<Task<()>>,
     /// The name of the chat model or the key of the image model in use.
@@ -222,6 +253,10 @@ pub struct ChatApp {
     /// What the model list leaves out, for the models asked about so far.
     facts: HashMap<ModelInfo, ModelFacts>,
     facts_request: Option<Task<()>>,
+    cloud_facts_request: Option<Task<()>>,
+    /// Whether the model in use went away, so that a cloud model must not take
+    /// its place unasked.
+    avoid_cloud: bool,
     /// Only the picker shows them, so they can wait until it is first opened.
     wants_facts: bool,
     picker_open: bool,
@@ -246,6 +281,10 @@ pub struct ChatApp {
     /// Which files couldn't be attached, and why.
     attach_error: Option<SharedString>,
     scroller: Entity<MessageScrollerState>,
+    /// The searches and sources that are shown in full.
+    expanded: HashSet<String>,
+    /// Whether `watch_replies` is waiting for a frame.
+    watching_replies: bool,
     sidebar_open: bool,
     /// How busy the computer is, once that has been measured.
     usage: Option<Usage>,
@@ -264,6 +303,12 @@ pub struct ChatApp {
     thumbnails_request: Option<Task<()>>,
     settings_host: Entity<InputState>,
     settings_status: Option<SettingsStatus>,
+    provider_key: Entity<InputState>,
+    provider_url: Entity<InputState>,
+    provider_models: Entity<InputState>,
+    provider_status: Option<SettingsStatus>,
+    /// The provider whose options are shown on the settings page.
+    open_provider: Option<Provider>,
     /// For the parts that are drawn without a context of the app's own.
     this: WeakEntity<Self>,
     placeholder: &'static str,
@@ -293,6 +338,22 @@ impl ChatApp {
             InputState::new(window, cx)
                 .placeholder("127.0.0.1:11434")
                 .default_value(saved_host)
+        });
+        let provider_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste a key")
+                .default_value(saved.together.api_key.clone())
+        });
+        let provider_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(providers::TOGETHER_BASE)
+                .default_value(saved.together.base_url.clone())
+        });
+        let provider_models = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Model ids, separated by commas")
+                .default_value(saved.together.models.join(", "))
         });
         let rename = cx.new(|cx| InputState::new(window, cx).placeholder("Chat title"));
         let system_prompt = cx.new(|cx| {
@@ -332,12 +393,10 @@ impl ChatApp {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&settings_host, |this, _, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.settings_status = None;
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(&settings_host, window, Self::on_host_input),
+            cx.subscribe_in(&provider_key, window, Self::on_provider_input),
+            cx.subscribe_in(&provider_url, window, Self::on_provider_input),
+            cx.subscribe_in(&provider_models, window, Self::on_provider_input),
             cx.subscribe_in(&rename, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } | InputEvent::Blur => {
                     this.commit_rename(window, cx)
@@ -369,11 +428,15 @@ impl ChatApp {
             chats,
             current: None,
             models: Models::Loading,
+            local_models: Vec::new(),
             model_list: Vec::new(),
+            together: saved.together,
             models_request: None,
             selected: None,
             facts: HashMap::new(),
             facts_request: None,
+            cloud_facts_request: None,
+            avoid_cloud: false,
             wants_facts: false,
             picker_open: false,
             picker_focus: cx.focus_handle(),
@@ -391,6 +454,8 @@ impl ChatApp {
             attaching: None,
             attach_error: None,
             scroller,
+            expanded: HashSet::new(),
+            watching_replies: false,
             sidebar_open: true,
             usage: None,
             usage_open: false,
@@ -407,6 +472,11 @@ impl ChatApp {
             thumbnails_request: None,
             settings_host,
             settings_status: None,
+            provider_key,
+            provider_url,
+            provider_models,
+            provider_status: None,
+            open_provider: None,
             this: cx.weak_entity(),
             placeholder: "Ask anything",
             _subscriptions,
@@ -428,14 +498,27 @@ impl ChatApp {
         this
     }
 
-    /// Turn on web search if there is a key for it.
-    pub fn find_exa(&mut self, cx: &mut Context<Self>) {
+    /// Turn on web search and cloud models if there are keys for them.
+    pub fn find_keys(&mut self, cx: &mut Context<Self>) {
         let (tx, rx) = oneshot::channel();
-        std::thread::spawn(move || tx.send(web::find_key()));
+        let names = [web::KEY_VAR, providers::TOGETHER_ENV];
+        std::thread::spawn(move || tx.send(web::find_keys(names)));
         cx.spawn(async move |this, cx| {
-            let Ok(Some(key)) = rx.await else { return };
-            this.update(cx, |this, _| this.exa = Some(Exa::new(&key)))
-                .ok();
+            let Ok([exa, together]) = rx.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if let Some(key) = exa {
+                    this.exa = Some(Exa::new(&key));
+                }
+                if together.is_some() {
+                    this.together.env_key = together;
+                    this.refresh_available();
+                    this.describe_cloud(cx);
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -502,43 +585,21 @@ impl ChatApp {
         }
     }
 
-    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page == Page::Settings {
-            self.page = Page::Chat;
-            self.input.update(cx, |input, cx| input.focus(window, cx));
-        } else {
-            let host = self.saved_host();
-            self.settings_host
-                .update(cx, |input, cx| input.set_value(host, window, cx));
-            self.settings_status = None;
-            self.page = Page::Settings;
-        }
-        cx.notify();
+    /// A client for `model` when a cloud provider serves it.
+    fn cloud_for(&self, model: &str) -> Option<Cloud> {
+        self.together.client().filter(|_| self.in_cloud(model))
     }
 
-    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.settings_host.read(cx).value().trim().to_string();
-        let host = if typed.is_empty() {
-            Ollama::default_host()
-        } else {
-            typed
-        };
-        let mut settings = self.store.load_settings();
-        settings.ollama_host = host.clone();
-        match self.store.save_settings(&settings) {
-            Ok(()) => {
-                self.settings_host
-                    .update(cx, |input, cx| input.set_value(host.clone(), window, cx));
-                self.settings_status = Some(SettingsStatus::Saved);
-                self.ollama = Ollama::new(&host);
-                self.facts.clear();
-                self.load_models(cx);
-            }
-            Err(err) => {
-                self.settings_status = Some(SettingsStatus::Failed(format!("{err:#}").into()));
-            }
-        }
-        cx.notify();
+    /// Whether `model` runs in the cloud rather than in Ollama.
+    fn in_cloud(&self, model: &str) -> bool {
+        let mut models = self.model_list.iter();
+        models.any(|info| info.name == model && info.provider.is_some())
+    }
+
+    fn selected_in_cloud(&self) -> bool {
+        self.selected
+            .as_deref()
+            .is_some_and(|model| self.in_cloud(model))
     }
 
     fn chat(&self, id: &str) -> Option<&Chat> {
@@ -618,15 +679,14 @@ impl ChatApp {
                         }
                     }
                     // A list already shown is better than an error.
-                    Err(_) if quiet && !this.model_list.is_empty() => {}
+                    Err(_) if quiet && !this.local_models.is_empty() => {}
                     Err(err) => {
                         this.models = Models::Failed(err.to_string().into());
-                        // Making images doesn't take Ollama.
-                        if this.studio.is_some() {
-                            this.set_models(Vec::new());
-                        }
+                        // Making images and cloud models don't take Ollama.
+                        this.set_models(Vec::new());
                     }
                 }
+                this.describe_cloud(cx);
                 cx.notify();
             })
             .ok();
@@ -643,9 +703,23 @@ impl ChatApp {
 
     /// Take in what Ollama has now, and which image models are downloaded.
     fn set_models(&mut self, models: Vec<ModelInfo>) {
-        self.model_list = models;
+        self.local_models = models;
+        self.refresh_available();
+    }
+
+    /// Put Ollama's models and the cloud's together.
+    fn refresh_available(&mut self) {
+        self.model_list = self
+            .local_models
+            .iter()
+            .cloned()
+            .chain(self.together.model_list())
+            .collect();
         self.installed = self.installed_models();
-        self.select_model();
+        // Until Ollama answers, its models can't be told from removed ones.
+        if !matches!(self.models, Models::Loading) {
+            self.select_model();
+        }
     }
 
     /// Select the open chat's model. A new chat keeps the one selected, then
@@ -655,18 +729,27 @@ impl ChatApp {
             // One whose model was removed asks for a new choice.
             let model = chat.data.model.clone();
             self.selected = self.has_model(&model).then_some(model);
+            self.avoid_cloud = self.selected.is_none();
             return;
         }
-        let last = self.chats.first().map(|chat| chat.data.model.clone());
-        let first = match self.model_list.first() {
+        // Chats only go to the cloud when someone picked a model there: never
+        // because Ollama is away, or because there is nothing else.
+        let used = self.selected.take();
+        self.avoid_cloud |= used.as_ref().is_some_and(|model| !self.has_model(model));
+        let last = self
+            .chats
+            .first()
+            .map(|chat| chat.data.model.clone())
+            .filter(|model| !self.avoid_cloud || !self.in_cloud(model));
+        let first = match self.local_models.first() {
             Some(model) => Some(model.name.clone()),
             None => images::models().first().map(ImageModel::key),
         };
-        let candidates = [self.selected.take(), last, first];
-        self.selected = candidates
+        self.selected = [used, last, first]
             .into_iter()
             .flatten()
             .find(|model| self.has_model(model));
+        self.avoid_cloud &= self.selected.is_none();
     }
 
     fn open_chat(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -674,6 +757,7 @@ impl ChatApp {
         if self.current != id {
             self.current = id;
             self.select_model();
+            self.describe_cloud(cx);
             let count = self.current_chat().map_or(0, |c| c.data.messages.len());
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
             self.edit_last = true;
@@ -766,46 +850,41 @@ impl ChatApp {
             .any(|info| info.name == model && info.can_use_tools());
         let exa = self.exa.clone().filter(|_| can_search);
         let images = self.can_see(&model).then(|| self.store.attachments_dir());
+        let cloud = self.cloud_for(&model);
 
-        let (tx, mut rx) = mpsc::unbounded();
+        let (tx, rx) = mpsc::unbounded();
         std::thread::spawn(move || {
-            // Sending fails once the reply task is dropped, which hangs up.
+            // Sending fails once the reply is dropped, which hangs up.
             let on_event = |event| tx.unbounded_send(ReplyEvent::Progress(event)).is_ok();
-            let result = ollama.chat_with(
-                &model,
-                &messages,
-                images.as_deref(),
-                exa.as_ref(),
-                &options,
-                on_event,
-            );
+            let result = match cloud {
+                Some(cloud) => cloud.chat_with(
+                    &model,
+                    &messages,
+                    images.as_deref(),
+                    exa.as_ref(),
+                    &options,
+                    on_event,
+                ),
+                None => ollama.chat_with(
+                    &model,
+                    &messages,
+                    images.as_deref(),
+                    exa.as_ref(),
+                    &options,
+                    on_event,
+                ),
+            };
             tx.unbounded_send(ReplyEvent::Finished(result)).ok();
         });
 
+        let events = Rc::new(RefCell::new(rx));
         let task = cx.spawn({
-            let id = id.to_string();
+            let (id, events) = (id.to_string(), events.clone());
             async move |this, cx| {
-                while let Some(event) = rx.next().await {
-                    let updated = this.update(cx, |this, cx| match event {
-                        ReplyEvent::Progress(ChatEvent::Text(text)) => {
-                            this.append_reply(&id, &text, cx)
-                        }
-                        ReplyEvent::Progress(ChatEvent::Searching(query)) => {
-                            this.start_search(&id, query, cx)
-                        }
-                        ReplyEvent::Progress(ChatEvent::Searched(search)) => {
-                            this.finish_search(&id, search, cx)
-                        }
-                        ReplyEvent::Finished(result) => {
-                            // Stopping finishes without an error too, so only
-                            // here is it known that the reply ran to its end.
-                            let succeeded = result.is_ok();
-                            this.finish_reply(&id, result.map(Some), cx);
-                            if succeeded {
-                                this.start_title(&id, cx);
-                            }
-                        }
-                    });
+                // Borrowed only to look: `deliver_replies` takes events too.
+                let next = || poll_fn(|cx| events.borrow_mut().poll_next_unpin(cx));
+                while let Some(event) = next().await {
+                    let updated = this.update(cx, |this, cx| this.on_reply(&id, event, cx));
                     if updated.is_err() {
                         break;
                     }
@@ -818,10 +897,68 @@ impl ChatApp {
             if let Some(reply) = chat.data.messages.last_mut() {
                 reply.model = Some(reply_model);
             }
-            chat.reply = Some(task);
+            chat.reply = Some(Reply {
+                _task: task,
+                events: Some(events),
+            });
         }
         self.sync_rows(id, cx);
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+    }
+
+    fn on_reply(&mut self, id: &str, event: ReplyEvent, cx: &mut Context<Self>) {
+        match event {
+            ReplyEvent::Progress(ChatEvent::Text(text)) => self.append_reply(id, &text, cx),
+            ReplyEvent::Progress(ChatEvent::Searching(query)) => self.start_search(id, query, cx),
+            ReplyEvent::Progress(ChatEvent::Searched(search)) => self.finish_search(id, search, cx),
+            ReplyEvent::Finished(result) => {
+                // Stopping finishes without an error too, so only here is it
+                // known that the reply ran to its end.
+                let succeeded = result.is_ok();
+                self.finish_reply(id, result.map(Some), cx);
+                if succeeded {
+                    self.start_title(id, cx);
+                }
+            }
+        }
+    }
+
+    /// Handle everything that has arrived of the replies being streamed.
+    fn deliver_replies(&mut self, cx: &mut Context<Self>) {
+        let streams: Vec<(String, ReplyEvents)> = self
+            .chats
+            .iter()
+            .filter_map(|chat| {
+                let events = chat.reply.as_ref()?.events.clone()?;
+                Some((chat.data.id.clone(), events))
+            })
+            .collect();
+        for (id, events) in streams {
+            loop {
+                let event = events.borrow_mut().try_recv();
+                let Ok(event) = event else { break };
+                self.on_reply(&id, event, cx);
+            }
+        }
+    }
+
+    /// Deliver replies with every frame, for as long as any is streamed.
+    ///
+    /// Tasks run from the main queue, and macOS doesn't get to that while each
+    /// frame waits for the display, as can happen after a key press. Without
+    /// this, a reply could then stay unseen until the next scroll or click.
+    /// Asking for a frame this way draws nothing unless something changed.
+    fn watch_replies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let streaming = |chat: &Chat| chat.reply.as_ref().is_some_and(|r| r.events.is_some());
+        if self.watching_replies || !self.chats.iter().any(streaming) {
+            return;
+        }
+        self.watching_replies = true;
+        cx.on_next_frame(window, |this, window, cx| {
+            this.watching_replies = false;
+            this.deliver_replies(cx);
+            this.watch_replies(window, cx);
+        });
     }
 
     /// Make a picture of the last message of a chat, or change the latest one.
@@ -896,7 +1033,10 @@ impl ChatApp {
             if let Some(reply) = chat.data.messages.last_mut() {
                 reply.model = Some(reply_model);
             }
-            chat.reply = Some(task);
+            chat.reply = Some(Reply {
+                _task: task,
+                events: None,
+            });
             chat.drawing = Some(Drawing {
                 shape,
                 progress: Progress {
@@ -971,7 +1111,7 @@ impl ChatApp {
                         JobEvent::Finished(result) => {
                             this.download_error =
                                 result.err().map(|err| (model, err.to_string().into()));
-                            this.set_models(this.model_list.clone());
+                            this.refresh_available();
                             // Last, as it holds this very task.
                             this.download = None;
                         }
@@ -1054,7 +1194,7 @@ impl ChatApp {
         let Some(chat) = self.chat_mut(id) else {
             return;
         };
-        chat.searching = Some(query.into());
+        chat.searching.push(query.into());
         self.sync_rows(id, cx);
     }
 
@@ -1062,7 +1202,10 @@ impl ChatApp {
         let Some(chat) = self.chat_mut(id) else {
             return;
         };
-        chat.searching = None;
+        let query = chat.searching.iter().position(|q| *q == search.query);
+        if let Some(ix) = query {
+            chat.searching.remove(ix);
+        }
         if let Some(reply) = chat.data.messages.last_mut() {
             reply.searches.push(search);
             // Keep "Let me look that up." apart from the answer after it.
@@ -1085,7 +1228,7 @@ impl ChatApp {
             return;
         };
         chat.reply = None;
-        chat.searching = None;
+        chat.searching.clear();
         // Cancels the picture, unless it is done.
         chat.drawing = None;
         match result {
@@ -1127,13 +1270,17 @@ impl ChatApp {
         };
         let model = chat.data.model.clone();
         let has_attachments = chat.data.messages.iter().any(|m| !m.attachments.is_empty());
+        let cloud = self.cloud_for(&model);
 
         let (tx, rx) = oneshot::channel();
         std::thread::spawn(move || {
             // The receiver goes with the task, which hangs up.
-            let result = ollama.title(&model, &question, &answer, has_attachments, || {
-                !tx.is_canceled()
-            });
+            let result = match cloud {
+                Some(cloud) => cloud.title(&model, &question, &answer, || !tx.is_canceled()),
+                None => ollama.title(&model, &question, &answer, has_attachments, || {
+                    !tx.is_canceled()
+                }),
+            };
             tx.send(result).ok();
         });
 
@@ -1338,7 +1485,11 @@ impl ChatApp {
 
     fn set_options_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.options_open = open;
-        if !open {
+        if open {
+            // It shows how much of the context is used, and of how much.
+            self.wants_facts = true;
+            self.describe_models(cx);
+        } else {
             self.persist_prompt_options(cx);
         }
         cx.notify();
@@ -1368,6 +1519,10 @@ impl ChatApp {
             .find(|model| &model.name == selected)
             .and_then(|model| self.facts.get(model))
             .and_then(|facts| facts.context_length);
+        // Ollama's default says nothing about a model in the cloud.
+        if known.is_none() && self.in_cloud(selected) {
+            return None;
+        }
         let limit = known.unwrap_or(DEFAULT_CONTEXT).max(1);
         let mut bytes = self.system_prompt.read(cx).value().len() as u64;
         bytes += self.input.read(cx).value().len() as u64;
@@ -1571,8 +1726,8 @@ impl ChatApp {
     /// sidebar buttons, which stay put, and the title of what the panel shows.
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match self.page {
-            Page::Settings => Some("Settings".to_string()),
-            Page::Library => Some("Library".to_string()),
+            // These have a heading of their own.
+            Page::Settings | Page::Library => Some(String::new()),
             Page::Chat => self.current_chat().map(|chat| chat.data.display_title()),
         };
         let padding = if cfg!(target_os = "macos") && !window.is_fullscreen() {
@@ -1748,30 +1903,21 @@ impl ChatApp {
             .pb(px(10.))
             .text_color(cx.theme().sidebar_foreground)
             .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .px(ROW_PADDING)
-                    .pb(px(8.))
-                    // The name starts where the labels of the rows below do.
-                    .gap(px(7.))
-                    .items_center()
-                    .text_color(cx.theme().foreground)
-                    .child(logo(18.))
-                    .child(div().text_size(px(17.)).font_medium().child("Chat")),
-            )
-            .child(
                 v_flex()
                     .flex_shrink_0()
                     .gap(px(2.))
-                    .pb(px(8.))
+                    .pb(px(12.))
                     .child(
                         nav_row("new-chat", LucideIcon::Plus, "New chat", is_new, cx)
+                            .group("new-chat")
                             .children(shortcut.map(|shortcut| {
                                 div()
                                     .id("new-chat-shortcut")
                                     .test_support()
                                     .ml_auto()
                                     .flex_shrink_0()
+                                    .opacity(0.)
+                                    .group_hover("new-chat", |this| this.opacity(1.))
                                     .text_size(LABEL_SIZE)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(shortcut.appearance(false))
@@ -1798,7 +1944,6 @@ impl ChatApp {
                         ),
                     ),
             )
-            .child(div().pb(px(8.)).child(hairline(cx)))
             .when(self.search_open, |this| {
                 this.child(
                     div()
@@ -1841,58 +1986,56 @@ impl ChatApp {
                     ),
             )
             .child(
-                v_flex()
+                h_flex()
                     .flex_shrink_0()
-                    .pt(px(4.))
-                    .child(hairline(cx))
+                    .pt(px(6.))
+                    .gap(px(4.))
+                    .items_center()
                     .child(
-                        div()
-                            .pt(px(4.))
-                            .pb(px(2.))
-                            .children(self.usage.map(|usage| self.render_usage_strip(usage, cx))),
-                    )
-                    .child(div().pb(px(4.)).child(hairline(cx)))
-                    .child(
-                        nav_row(
-                            "open-settings",
-                            LucideIcon::Settings,
-                            "Settings",
-                            self.page == Page::Settings,
-                            cx,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
+                        div().flex_1().min_w_0().child(
+                            nav_row(
+                                "open-settings",
+                                LucideIcon::Settings,
+                                "Settings",
+                                self.page == Page::Settings,
+                                cx,
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
+                            ),
                         ),
-                    ),
+                    )
+                    .children(self.usage.map(|usage| self.render_usage_button(usage, cx))),
             )
     }
 
-    fn render_usage_strip(&self, usage: Usage, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// How full the memory is, at a glance. The rest is a click away.
+    fn render_usage_button(
+        &self,
+        usage: Usage,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let (app, content) = (cx.weak_entity(), cx.weak_entity());
+        let ratio = usage.memory_ratio();
+        let color = usage_color(ratio, cx).unwrap_or(cx.theme().muted_foreground);
         let trigger = Button::new("usage")
             .ghost()
-            .w_full()
-            .h(px(42.))
-            .px(ROW_PADDING)
+            .flex_shrink_0()
+            .size(px(32.))
             .rounded(ButtonRounded::Size(px(12.)))
             .tooltip(format!(
-                "In use on this computer · Memory {} · Click to manage loaded models",
-                usage.memory_label()
+                "Memory {}% · CPU {}",
+                usage.memory_percent(),
+                usage.cpu_label()
             ))
             .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(12.))
-                    .child(usage_meter("CPU", usage.cpu_label(), usage.cpu_ratio(), cx))
-                    .child(usage_meter(
-                        "Memory",
-                        format!("{}%", usage.memory_percent()),
-                        usage.memory_ratio(),
-                        cx,
-                    )),
+                ProgressCircle::new("memory-ring")
+                    .value(ratio * 100.)
+                    .with_size(px(16.))
+                    .color(color),
             );
         Popover::new("usage-popover")
-            .anchor(Anchor::TopCenter)
+            .anchor(Anchor::BottomCenter)
             .arrow(true)
             .open(self.usage_open)
             .track_focus(&self.usage_focus)
@@ -1927,15 +2070,16 @@ impl ChatApp {
                     .gap(px(8.))
                     .text_size(px(12.5))
                     .text_color(muted)
-                    .child(Spinner::new().xsmall())
+                    .child(Waiting::new().small())
                     .child("Checking loaded models…")
                     .into_any_element(),
             ],
             (Some(running), _) if running.is_empty() => vec![
                 div()
                     .text_size(px(12.5))
+                    .line_height(px(18.))
                     .text_color(muted)
-                    .child("No chat models are loaded. The next message loads one.")
+                    .child("None. The next message loads one.")
                     .into_any_element(),
             ],
             (Some(running), _) => running
@@ -1993,29 +2137,45 @@ impl ChatApp {
                 })
                 .collect(),
         };
+        let has_loaded = self
+            .running
+            .as_ref()
+            .is_some_and(|models| !models.is_empty());
+        let meters = self.usage.map(|usage| {
+            v_flex()
+                .gap(px(10.))
+                .child(usage_meter(
+                    "Memory",
+                    usage.memory_label(),
+                    usage.memory_ratio(),
+                    cx,
+                ))
+                .child(usage_meter("CPU", usage.cpu_label(), usage.cpu_ratio(), cx))
+        });
         v_flex()
             .id("usage-popover-content")
-            .gap(px(10.))
-            .child(
-                v_flex()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_medium()
-                            .text_color(muted)
-                            .child("Models in memory"),
-                    )
-                    .child(div().text_size(px(15.)).font_medium().child("Ollama")),
-            )
-            .child(v_flex().gap(px(8.)).children(rows))
+            .gap(px(12.))
+            .children(meters)
             .child(
                 div()
-                    .text_size(px(11.5))
-                    .line_height(px(16.))
+                    .pt(px(4.))
+                    .text_size(px(12.5))
+                    .font_medium()
                     .text_color(muted)
-                    .child("Unloading frees memory now. The next message loads the model again."),
+                    .child("Loaded models"),
             )
+            .child(v_flex().gap(px(8.)).children(rows))
+            .when(has_loaded, |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(muted)
+                        .child(
+                            "Unloading frees memory now. The next message loads the model again.",
+                        ),
+                )
+            })
     }
 
     fn render_row(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2023,7 +2183,6 @@ impl ChatApp {
         let title = chat.data.display_title();
         let is_active = self.current.as_ref() == Some(&id) && self.page == Page::Chat;
         let is_renaming = self.renaming.as_deref() == Some(id.as_str());
-        let kind = ChatKind::of(&chat.data);
         let pinned = chat.data.pinned;
         let app = self.this.clone();
         row(SharedString::from(format!("chat-{id}")))
@@ -2037,19 +2196,6 @@ impl ChatApp {
                     this.hover(|this| this.bg(HOVERED_ROW.bg(cx)))
                 }
             })
-            .child(
-                // A margin rather than a gap, which the actions would also get
-                // while they take no room.
-                Icon::new(kind.icon())
-                    .size(px(16.))
-                    .mr(px(9.))
-                    .flex_shrink_0()
-                    .text_color(if is_active {
-                        cx.theme().foreground
-                    } else {
-                        cx.theme().muted_foreground
-                    }),
-            )
             .when(is_renaming, |this| {
                 this.child(
                     div()
@@ -2075,7 +2221,7 @@ impl ChatApp {
                     div()
                         .flex_shrink_0()
                         .ml(px(8.))
-                        .child(Spinner::new().xsmall()),
+                        .child(Waiting::new().small()),
                 )
             })
             .when(!is_renaming, |this| {
@@ -2388,9 +2534,9 @@ impl ChatApp {
                 v_flex()
                     .px(px(8.))
                     .gap(px(10.))
-                    .children(message.searches.iter().enumerate().map(|(n, search)| {
-                        render_search(SharedString::from(format!("search-{id}-{n}")), search, cx)
-                    }))
+                    .when(!message.searches.is_empty(), |this| {
+                        this.child(self.render_searches(&id, ix, &message.searches, cx))
+                    })
                     .when(!message.content.is_empty(), |this| {
                         this.child(markdown::reply(id.clone(), message.content.clone(), cx))
                     })
@@ -2409,21 +2555,22 @@ impl ChatApp {
                     .when(
                         is_streaming
                             && chat.drawing.is_none()
-                            && (message.content.is_empty() || chat.searching.is_some()),
+                            && (message.content.is_empty() || !chat.searching.is_empty()),
                         |this| {
-                            let status = match &chat.searching {
-                                Some(query) => format!("Searching the web for “{query}”…").into(),
-                                None => SharedString::from("Thinking…"),
-                            };
+                            let status = sources::searching_label(&chat.searching)
+                                .unwrap_or("Thinking…".into());
                             this.child(
                                 h_flex()
                                     .gap(px(8.))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(Spinner::new().small())
+                                    .child(Waiting::new())
                                     .child(div().min_w_0().truncate().child(status)),
                             )
                         },
                     )
+                    .when(!is_streaming, |this| {
+                        this.children(self.render_sources(&id, ix, message, cx))
+                    })
                     .when(!is_streaming && message.picture.is_none(), |this| {
                         this.child(h_flex().ml(px(-4.)).items_center().child(metrics))
                     })
@@ -2552,7 +2699,7 @@ impl ChatApp {
     fn render_new_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_models = self.selected.is_some();
         let (title, detail): (&str, SharedString) = match (&self.models, self.image_model()) {
-            (Models::Failed(error), Some(_)) => (
+            (Models::Failed(error), Some(_)) if self.model_list.is_empty() => (
                 "What will you create?",
                 format!("Only image models are available. {error}").into(),
             ),
@@ -2569,23 +2716,26 @@ impl ChatApp {
                 "What will you create?",
                 "Pick a style, then describe your idea below.".into(),
             ),
+            (_, None) if has_models => ("What’s on your mind?", "".into()),
             (Models::Loading, None) => ("Connecting to Ollama…", "".into()),
-            (Models::Failed(_), None) => ("Ollama isn’t available", OLLAMA_NEEDED.into()),
-            (Models::Ready, None) if !has_models => ("No models installed", MODEL_NEEDED.into()),
-            (Models::Ready, None) if self.studio.is_some() => (
-                "What’s on your mind?",
-                "Ask anything, or pick an image model to create a picture.".into(),
+            (_, None) if !has_models && !self.model_list.is_empty() => (
+                "Pick a model",
+                "There is no model on this computer to use, but cloud models are in the list below."
+                    .into(),
             ),
-            (Models::Ready, None) => ("What’s on your mind?", "Ask anything below.".into()),
+            (Models::Failed(_), None) => ("Ollama isn’t available", OLLAMA_NEEDED.into()),
+            (Models::Ready, None) => ("No models installed", MODEL_NEEDED.into()),
         };
         // Someone here to make images can do without a chat model.
         let help = match &self.models {
             Models::Ready if has_models => None,
+            Models::Failed(_) if self.selected_in_cloud() => None,
             _ => self.render_ollama_help(["get-ollama", "copy-pull", "retry-models"], cx),
         };
-        // With an image model picked, the text above already has the error.
+        // With an image model or a cloud model picked, the text above has all
+        // that is needed; the error only matters when nothing can answer.
         let error = match &self.models {
-            Models::Failed(error) if self.image_model().is_none() => Some(error.clone()),
+            Models::Failed(error) if !has_models => Some(error.clone()),
             _ => None,
         };
         // In a window too short for it, this gives way before the prompt does.
@@ -2675,211 +2825,6 @@ impl ChatApp {
                     .on_click(cx.listener(|this, _, _, cx| this.load_models(cx))),
             );
         Some(row.into_any_element())
-    }
-
-    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let images: SharedString = match &self.studio {
-            Some(studio) => format!(
-                "Ready. Models are kept in {}, and an image goes when its chat is deleted.",
-                studio.models_dir().display()
-            )
-            .into(),
-            None => IMAGES_NEEDED.into(),
-        };
-        let data_dir = self.store.dir().display().to_string();
-        let (status, status_color): (SharedString, _) = match (&self.settings_status, &self.models)
-        {
-            (Some(SettingsStatus::Failed(error)), _) => (error.clone(), cx.theme().danger),
-            (Some(SettingsStatus::Saved), Models::Ready) => {
-                ("Saved. Connected to Ollama.".into(), cx.theme().success)
-            }
-            (_, Models::Loading) => ("Connecting to Ollama…".into(), muted),
-            (_, Models::Ready) => ("Connected to Ollama.".into(), cx.theme().success),
-            (_, Models::Failed(error)) => (error.clone(), cx.theme().danger),
-        };
-
-        v_flex()
-            .id("settings-page")
-            .test_support()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(640.))
-                    .mx_auto()
-                    .px(px(24.))
-                    .py(px(32.))
-                    .gap(px(20.))
-                    .child(
-                        v_flex()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .font_family(DISPLAY_FONT)
-                                    .text_size(px(30.))
-                                    .line_height(px(38.))
-                                    .child("Settings"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(muted)
-                                    .child("Connection and storage."),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(10.))
-                            .p(px(20.))
-                            .rounded(px(24.))
-                            .bg(cx.theme().muted)
-                            .child(
-                                div()
-                                    .text_size(LABEL_SIZE)
-                                    .font_medium()
-                                    .text_color(muted)
-                                    .child("Connection"),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap(px(2.))
-                                    .child(div().text_size(px(14.)).font_medium().child("Ollama host"))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .line_height(px(18.))
-                                            .text_color(muted)
-                                            .child(
-                                                "Where Ollama listens. Plain HTTP only, for example 127.0.0.1:11434.",
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&self.settings_host).small().cleanable(true),
-                                        ),
-                                    )
-                                    .child(
-                                        Button::new("save-settings")
-                                            .small()
-                                            .primary()
-                                            .label("Save")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_settings(window, cx)
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .text_size(px(12.5))
-                                    .text_color(status_color)
-                                    .child(status),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(10.))
-                            .p(px(20.))
-                            .rounded(px(24.))
-                            .bg(cx.theme().muted)
-                            .child(
-                                div()
-                                    .text_size(LABEL_SIZE)
-                                    .font_medium()
-                                    .text_color(muted)
-                                    .child("Storage"),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.))
-                                            .font_medium()
-                                            .child("Chats folder"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .line_height(px(18.))
-                                            .text_color(muted)
-                                            .child(
-                                                "Every chat is saved here as a JSON file.",
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(8.))
-                                    .rounded(px(12.))
-                                    .bg(cx.theme().background)
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(12.))
-                                    .child(data_dir),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(10.))
-                            .p(px(20.))
-                            .rounded(px(24.))
-                            .bg(cx.theme().muted)
-                            .child(
-                                div()
-                                    .text_size(LABEL_SIZE)
-                                    .font_medium()
-                                    .text_color(muted)
-                                    .child("Images"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .line_height(px(18.))
-                                    .text_color(muted)
-                                    .child(images),
-                            )
-                            .when(self.studio.is_none(), |this| {
-                                this.child(
-                                    h_flex().child(image_setup_button("settings-image-setup", cx)),
-                                )
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(6.))
-                            .p(px(20.))
-                            .rounded(px(24.))
-                            .bg(cx.theme().muted)
-                            .child(
-                                div()
-                                    .text_size(LABEL_SIZE)
-                                    .font_medium()
-                                    .text_color(muted)
-                                    .child("About"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_medium()
-                                    .child(format!("Chat {}", env!("CARGO_PKG_VERSION"))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(muted)
-                                    .child("A small desktop app for chatting with local models and making images."),
-                            ),
-                    ),
-            )
     }
 
     fn render_error(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -3049,9 +2994,7 @@ impl ChatApp {
         let image_model = self.image_model();
         let missing = image_model.filter(|model| !self.installed.contains(model));
         let action = if self.is_replying() {
-            chip("stop", LucideIcon::Square, "Stop", false, cx)
-                .h(px(38.))
-                .rounded(ButtonRounded::Size(px(19.)))
+            round_button("stop", LucideIcon::Square, "Stop", false, cx)
                 .tooltip_with_action("Stop", &StopGenerating, Some(KEY_CONTEXT))
                 .on_click(cx.listener(|this, _, _, cx| this.stop_reply(cx)))
         } else if let Some(model) = missing {
@@ -3071,7 +3014,8 @@ impl ChatApp {
                 Some(_) => (LucideIcon::Sparkle, "Generate"),
                 None => (LucideIcon::ArrowUp, "Send"),
             };
-            main_button("send", icon, label, can_send, cx)
+            round_button("send", icon, label, can_send, cx)
+                .tooltip(label)
                 .disabled(!can_send)
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
@@ -3081,21 +3025,14 @@ impl ChatApp {
         };
         let context = self
             .context_usage(cx)
+            // No news until it fills up. The prompt settings always have it.
+            .filter(|(percent, ..)| *percent >= CONTEXT_SHOWN_FROM)
             .map(|(percent, label, tokens, limit, known)| {
-                let rounded = percent.round() as u32;
-                let shown = if tokens > 0 && rounded == 0 {
-                    "<1%".to_string()
-                } else {
-                    format!("{rounded}%")
-                };
+                let shown = format!("{}%", percent.round() as u32);
                 let color: Hsla = if percent > 90. {
                     cx.theme().danger
                 } else if percent > 75. {
-                    if cx.theme().is_dark() {
-                        rgb(0xfbbf24).into()
-                    } else {
-                        rgb(0xc2670a).into()
-                    }
+                    amber(cx)
                 } else {
                     cx.theme().primary
                 };
@@ -3238,6 +3175,36 @@ impl ChatApp {
             Some(true) => "On",
             Some(false) => "Off",
         };
+        let context = self
+            .context_usage(cx)
+            .map(|(percent, label, tokens, _, known)| {
+                let limit = if known {
+                    label
+                } else {
+                    format!("{label}, Ollama’s default")
+                };
+                h_flex()
+                    .id("context-row")
+                    .test_support()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .child(div().text_size(px(13.)).font_medium().child("Context used"))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(muted)
+                                    .child(format!("About {tokens} tokens of {limit}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .child(format!("{}%", percent.round() as u32)),
+                    )
+            });
         v_flex()
             .id("prompt-settings-content")
             .gap(px(12.))
@@ -3257,7 +3224,7 @@ impl ChatApp {
                             .font_medium()
                             .child("System prompt"),
                     )
-                    .child(Input::new(&self.system_prompt).small().cleanable(true)),
+                    .child(Input::new(&self.system_prompt)),
             )
             .child(
                 h_flex()
@@ -3352,6 +3319,7 @@ impl ChatApp {
                         })),
                     ),
             )
+            .children(context)
             .child(
                 h_flex().justify_end().child(
                     Button::new("reset-prompt-settings")
@@ -3400,68 +3368,11 @@ fn render_drawing(id: &SharedString, drawing: &Drawing, cx: &App) -> impl IntoEl
             h_flex()
                 .gap(px(8.))
                 .text_size(px(15.))
-                .child(Spinner::new().small())
+                .child(Waiting::new())
                 .child(progress.message.clone())
                 .children(percent.map(|p| div().text_color(cx.theme().muted_foreground).child(p))),
         )
-        .child(
-            frame(div(), drawing.shape)
-                .bg(cx.theme().secondary)
-                .with_animation(
-                    SharedString::from(format!("drawing-pulse-{id}")),
-                    Animation::new(Duration::from_secs(2))
-                        .repeat()
-                        .with_easing(pulsating_between(0.35, 0.9)),
-                    |this, delta| this.opacity(delta),
-                ),
-        )
-}
-
-/// A web search above the reply it led to, with links to what it found.
-fn render_search(id: SharedString, search: &Search, cx: &App) -> impl IntoElement {
-    let outcome = match &search.error {
-        Some(error) => Some(error.clone()),
-        None if search.pages.is_empty() => Some("Nothing found".into()),
-        None => None,
-    };
-    v_flex()
-        .id(id.clone())
-        .test_support()
-        .gap(px(2.))
-        .text_size(LABEL_SIZE)
-        .text_color(cx.theme().muted_foreground)
-        .child(
-            h_flex()
-                .gap(px(6.))
-                .child(Icon::new(LucideIcon::Globe).size(px(13.)))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("Searched the web for “{}”", search.query)),
-                ),
-        )
-        .child(
-            h_flex()
-                .flex_wrap()
-                .pl(px(19.))
-                .gap_x(px(10.))
-                .children(outcome)
-                .children(search.pages.iter().enumerate().map(|(n, page)| {
-                    Link::new(SharedString::from(format!("{id}-{n}")))
-                        .href(page.url.clone())
-                        .child(page.site().to_string())
-                })),
-        )
-}
-
-/// A faint 1px line between parts of the sidebar.
-fn hairline(cx: &App) -> impl IntoElement + use<> {
-    div()
-        .flex_shrink_0()
-        .h(px(1.))
-        .mx(ROW_PADDING)
-        .bg(cx.theme().border.opacity(0.65))
+        .child(Pulse(frame(div(), drawing.shape).bg(cx.theme().secondary)))
 }
 
 /// A sidebar row.
@@ -3474,7 +3385,7 @@ fn row(
         .tab_index(0)
         .flex_shrink_0()
         .w_full()
-        .h(px(34.))
+        .h(px(32.))
         .px(ROW_PADDING)
         .rounded(px(12.))
         .text_size(px(13.5))
@@ -3506,47 +3417,6 @@ fn nav_row(
         .child(label)
 }
 
-/// What kind of chat a row is, for its leading icon.
-#[derive(Clone, Copy)]
-enum ChatKind {
-    Code,
-    Image,
-    File,
-    Chat,
-}
-
-impl ChatKind {
-    fn of(chat: &Conversation) -> Self {
-        if chat.model.starts_with("image/") || chat.pictures().next().is_some() {
-            return Self::Image;
-        }
-        if chat
-            .messages
-            .iter()
-            .any(|message| message.content.contains("```"))
-        {
-            return Self::Code;
-        }
-        if chat
-            .messages
-            .iter()
-            .any(|message| !message.attachments.is_empty())
-        {
-            return Self::File;
-        }
-        Self::Chat
-    }
-
-    fn icon(self) -> LucideIcon {
-        match self {
-            Self::Code => LucideIcon::Code,
-            Self::Image => LucideIcon::Image,
-            Self::File => LucideIcon::FileText,
-            Self::Chat => LucideIcon::MessageSquare,
-        }
-    }
-}
-
 /// Whether a chat matches what is in the search field: title, model, message
 /// text or an attached file's name.
 fn chat_matches(chat: &Conversation, query: &str) -> bool {
@@ -3572,6 +3442,26 @@ fn chat_matches(chat: &Conversation, query: &str) -> bool {
     })
 }
 
+/// The color of a meter that is worth a look. Memory is often three quarters
+/// full on a healthy Mac, which is no news.
+fn usage_color(ratio: f32, cx: &App) -> Option<Hsla> {
+    if ratio > 0.95 {
+        Some(cx.theme().danger)
+    } else if ratio > 0.85 {
+        Some(amber(cx))
+    } else {
+        None
+    }
+}
+
+fn amber(cx: &App) -> Hsla {
+    if cx.theme().is_dark() {
+        rgb(0xfbbf24).into()
+    } else {
+        rgb(0xc2670a).into()
+    }
+}
+
 /// One compact telemetry meter.
 fn usage_meter(
     label: &'static str,
@@ -3579,19 +3469,9 @@ fn usage_meter(
     ratio: f32,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    // Memory is often three quarters full on a healthy Mac, which is no news.
-    let (bar, text) = if ratio > 0.95 {
-        (cx.theme().danger, cx.theme().danger)
-    } else if ratio > 0.85 {
-        let amber: Hsla = if cx.theme().is_dark() {
-            rgb(0xfbbf24).into()
-        } else {
-            rgb(0xc2670a).into()
-        };
-        (amber, amber)
-    } else {
-        (cx.theme().primary, cx.theme().foreground)
-    };
+    let alarm = usage_color(ratio, cx);
+    let bar = alarm.unwrap_or(cx.theme().primary);
+    let text = alarm.unwrap_or(cx.theme().foreground);
     v_flex()
         .flex_1()
         .min_w_0()
@@ -3669,6 +3549,7 @@ impl DateGroup {
 
 impl Render for ChatApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.watch_replies(window, cx);
         let placeholder = match self.image_model() {
             Some(model)
                 if model.supports_editing && !self.drafts.is_empty()
@@ -3809,14 +3690,14 @@ mod tests {
 
     use jiff::{Timestamp, tz::TimeZone};
 
-    use super::ChatApp;
+    use super::{Chat, ChatApp, ChatEvent, Rc, RefCell, Reply, ReplyEvent, Task};
     use crate::{
         KEY_CONTEXT, NewChat,
         ollama::{
             Ollama,
             tests::{PAGES, SEARCH_CALL, accept, respond, serve},
         },
-        store::{Conversation, Role, Store, now_millis},
+        store::{Conversation, Page, Role, Store, now_millis},
         web::Exa,
     };
 
@@ -3857,9 +3738,10 @@ mod tests {
             crate::theme::init(cx);
         });
         let ollama = Ollama::new(host);
+        let store = Store::new(dir.into());
         let mut app = None;
         let window = cx.open_window(size(px(1000.), px(700.)), |window, cx| {
-            let view = cx.new(|cx| ChatApp::new(Store::new(dir.into()), ollama, window, cx));
+            let view = cx.new(|cx| ChatApp::new(store, ollama, window, cx));
             app = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -3933,6 +3815,12 @@ mod tests {
             ("mistral:latest", "mistral"),
             ("qwen3:7b", "qwen3:7b"),
             ("hf.co/a/b:latest", "hf.co/a/b"),
+            ("alice/qwen3:7b", "alice/qwen3:7b"),
+            ("alice/qwen3:latest", "alice/qwen3"),
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "DeepSeek-V4.1-Flash-1214",
+            ),
         ] {
             assert_eq!(super::display_name(name), shown);
         }
@@ -4186,11 +4074,9 @@ mod tests {
             window.render_frame(cx);
             let row = window.find(id.clone()).bounds();
             let title = window.within(id.clone()).find("chat-title").bounds();
-            let kind_icon = window.within(id.clone()).find_all("chat-title");
-            assert_eq!(kind_icon.len(), 1);
-            // The title has the row minus its padding and the leading kind icon,
-            // and lines up with the labels of the rows above the history.
-            assert_eq!(title.left() - row.left(), px(35.));
+            // The title has the row minus its padding, and lines up with the
+            // heading of its group.
+            assert_eq!(title.left() - row.left(), px(10.));
             assert!(title.right() <= row.right() - px(10.));
 
             window.hover(id.clone(), cx);
@@ -4261,7 +4147,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn shows_usage_above_the_settings(cx: &mut TestAppContext) {
+    async fn shows_usage_beside_the_settings(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS]);
         wait(cx, window, &app, |app, _| app.selected.is_some()).await;
@@ -4276,8 +4162,8 @@ mod tests {
             window.render_frame(cx);
             let usage = window.find("usage").bounds();
             let settings = window.find("open-settings").bounds();
-            assert!(usage.bottom() <= settings.top() && usage.right() <= px(250.));
-            assert!(settings.top() - usage.bottom() < px(12.));
+            assert_eq!(usage.center().y, settings.center().y);
+            assert!(usage.left() >= settings.right() && usage.right() <= px(250.));
         })
         .unwrap();
     }
@@ -4437,13 +4323,24 @@ mod tests {
 
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
+            // An empty context is no news.
+            assert!(window.try_find("context-usage").is_none());
+            app.update(cx, |app, cx| {
+                let text = "word ".repeat(2000);
+                app.input
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+                cx.notify();
+            });
+            window.render_frame(cx);
             assert!(window.try_find("context-usage").is_some());
-            window.click("context-usage", cx);
         })
         .unwrap();
-        wait(cx, window, &app, |app, _| !app.facts.is_empty()).await;
 
         click(cx, window, "prompt-settings");
+        assert!(shows(cx, window, "context-row"));
+        // The model turns out to take in far more than Ollama's default.
+        wait(cx, window, &app, |app, _| !app.facts.is_empty()).await;
+        assert!(!shows(cx, window, "context-usage"));
         click(cx, window, "temperature-up");
         click(cx, window, "thinking-toggle");
         cx.read(|cx| {
@@ -4559,6 +4456,54 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn frames_deliver_replies(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let frame = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.simulate_next_frame(cx);
+            })
+            .unwrap();
+        };
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut chat = Chat::new(Conversation::new("Hi", "b:7b".into()));
+                chat.data.push(Role::User, "Hi".into());
+                chat.data.push(Role::Assistant, String::new());
+                // The task does nothing, as when the main queue is held up.
+                chat.reply = Some(Reply {
+                    _task: Task::ready(()),
+                    events: Some(Rc::new(RefCell::new(rx))),
+                });
+                app.current = Some(chat.data.id.clone());
+                app.chats.insert(0, chat);
+                cx.notify();
+            })
+        });
+        for text in ["Hel", "lo"] {
+            let event = ReplyEvent::Progress(ChatEvent::Text(text.into()));
+            tx.unbounded_send(event).ok();
+        }
+        frame(cx);
+        cx.update(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.chats[0].data.messages[1].content, "Hello");
+            assert!(app.chats[0].reply.is_some() && app.watching_replies);
+        });
+        let failed = ReplyEvent::Finished(Err(anyhow::anyhow!("gone")));
+        tx.unbounded_send(failed).ok();
+        frame(cx);
+        cx.update(|cx| {
+            let app = app.read(cx);
+            assert!(app.chats[0].reply.is_none() && !app.watching_replies);
+            assert_eq!(app.chats[0].error.as_deref(), Some("gone"));
+        });
+    }
+
+    #[gpui_kit::test]
     async fn searches_the_web_for_models_with_tools(cx: &mut TestAppContext) {
         const MODELS: (&str, &str) = (
             "200 OK",
@@ -4579,9 +4524,37 @@ mod tests {
         assert_eq!(reply.searches[0].pages[0].title, "Rust");
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert!(app.read(cx).chats[0].searching.is_none());
-            let id = gpui_kit::SharedString::from(format!("search-{}-1-0", saved[0].id));
-            assert!(window.try_find(id).is_some());
+            assert!(app.read(cx).chats[0].searching.is_empty());
+            let id = |name: &str, end: &str| {
+                gpui_kit::SharedString::from(format!("{name}-{}-1{end}", saved[0].id))
+            };
+            assert!(window.try_find(id("source", "-0")).is_some());
+            // What was searched for shows when asked.
+            assert!(window.try_find(id("queries", "")).is_none());
+            window.click(id("searches", ""), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(id("queries", "")).is_some());
+            window.click(id("searches", ""), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(id("queries", "")).is_none());
+
+            // Showing every source doesn't move the ones already there.
+            app.update(cx, |app, cx| {
+                let pages = &mut app.chats[0].data.messages[1].searches[0].pages;
+                let page = pages[0].clone();
+                pages.extend((0..30).map(|n| Page {
+                    url: format!("https://site-{n}.org/"),
+                    ..page.clone()
+                }));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find(id("source", "-3")).is_none());
+            let top = window.find(id("sources", "")).bounds().top();
+            window.click(id("all-sources", ""), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(id("source", "-3")).is_some());
+            assert_eq!(window.find(id("sources", "")).bounds().top(), top);
         })
         .unwrap();
     }
@@ -4833,13 +4806,258 @@ mod tests {
             window.click("open-settings", cx);
             window.render_frame(cx);
             assert_eq!(app.read(cx).page, super::Page::Settings);
+            assert!(window.try_find("settings-page").is_some());
+
+            // Each provider's options are out of the way until asked for, and
+            // one shows at a time.
+            assert!(window.try_find("save-settings").is_none());
+            window.click("ollama-options", cx);
+            window.render_frame(cx);
             assert!(window.try_find("save-settings").is_some());
-            window.click("open-settings", cx);
+            window.click("cloud-options", cx);
             window.render_frame(cx);
             assert!(window.try_find("save-settings").is_none());
+            assert!(window.try_find("save-providers").is_some());
+            window.click("cloud-options", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("save-providers").is_none());
+            // Without a key there is nothing to turn on.
+            assert!(window.try_find("toggle-cloud").is_none());
+
+            window.click("open-settings", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-page").is_none());
         })
         .unwrap();
         cx.read(|cx| assert_eq!(app.read(cx).page, super::Page::Chat));
+    }
+
+    #[gpui_kit::test]
+    async fn configures_together_ai_and_chats_with_its_model(cx: &mut TestAppContext) {
+        const CLOUD_REPLY: (&str, &str) = (
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1}}\n\n\
+             data: [DONE]\n\n",
+        );
+        const CLOUD_TITLE: (&str, &str) = (
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\\\"Greeting.\\\"\"}}]}\n\n\
+             data: [DONE]\n\n",
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let host = serve(vec![MODELS, CLOUD_REPLY, CLOUD_TITLE]);
+        let (window, app) = open_at(cx, temp.path(), &host);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+
+        // The settings lead to the provider's options.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("open-settings", cx);
+            window.render_frame(cx);
+            assert_eq!(app.read(cx).page, super::Page::Settings);
+            window.click("cloud-options", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("save-providers").is_some());
+
+            app.update(cx, |app, cx| {
+                app.provider_key
+                    .update(cx, |input, cx| input.set_value("test-key", window, cx));
+                app.provider_url
+                    .update(cx, |input, cx| input.set_value(host.clone(), window, cx));
+                app.provider_models.update(cx, |input, cx| {
+                    input.set_value(super::providers::TOGETHER_MODEL, window, cx)
+                });
+            });
+            window.render_frame(cx);
+            window.click("save-providers", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let model = super::providers::TOGETHER_MODEL;
+        let store = Store::new(temp.path().into());
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(matches!(
+                app.provider_status,
+                Some(super::SettingsStatus::Saved)
+            ));
+            assert!(app.model_list.iter().any(|info| info.name == model));
+            assert!(
+                app.model_list
+                    .iter()
+                    .any(|info| info.name == model && info.can_use_tools())
+            );
+        });
+        let saved = store.load_settings();
+        assert_eq!(saved.together.api_key, "test-key");
+        assert_eq!(saved.together.models, vec![model]);
+
+        // Picking it and sending a message goes to the cloud, not to Ollama.
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| app.use_model(model.to_string(), window, cx));
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.input
+                    .update(cx, |input, cx| input.set_value("Hello", window, cx));
+                app.send(window, cx);
+            });
+        })
+        .unwrap();
+        wait(cx, window, &app, |app, _| {
+            app.chats.first().is_some_and(|chat| chat.reply.is_none())
+        })
+        .await;
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let chat = app.current_chat().unwrap();
+            assert!(chat.error.is_none(), "{:?}", chat.error);
+            assert_eq!(chat.data.messages.len(), 2, "{:?}", chat.data.messages);
+            assert_eq!(chat.data.messages[1].content, "Hi");
+            assert_eq!(chat.data.messages[1].model.as_deref(), Some(model));
+            let stats = chat.data.messages[1].stats.unwrap();
+            assert_eq!(stats.prompt_eval_count, 7);
+            assert_eq!(stats.eval_count, 1);
+        });
+        wait(cx, window, &app, settled).await;
+        assert_eq!(
+            cx.read(|cx| app.read(cx).current_chat().unwrap().data.title.clone()),
+            "Greeting"
+        );
+    }
+
+    /// Where nothing listens, so that no test reaches a real provider.
+    const NOWHERE: &str = "http://127.0.0.1:9";
+
+    /// Save a key for cloud models at `base_url`, as the providers page does.
+    fn save_cloud_key(dir: &std::path::Path, base_url: &str) {
+        let store = Store::new(dir.into());
+        let mut settings = store.load_settings();
+        settings.together.api_key = "test-key".into();
+        settings.together.base_url = base_url.into();
+        store.save_settings(&settings).unwrap();
+    }
+
+    const CLOUD_MODEL: &str = super::providers::TOGETHER_MODEL;
+
+    #[gpui_kit::test]
+    async fn never_moves_to_the_cloud_unasked(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        save_cloud_key(temp.path(), NOWHERE);
+        // Even when the latest chat was in the cloud.
+        let chat = Conversation::new("cloud", CLOUD_MODEL.into());
+        Store::new(temp.path().into()).save(&chat).unwrap();
+        let responses = vec![MODELS, FAILURE, FAILURE, MODELS];
+        let (window, app) = open(cx, temp.path(), responses);
+        wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
+        cx.read(|cx| assert_eq!(app.read(cx).selected.as_deref(), Some(CLOUD_MODEL)));
+
+        // With a local model picked, Ollama going away leaves none, however
+        // often it is tried again.
+        let local = cx.read(|cx| app.read(cx).local_models[0].name.clone());
+        pick_model(cx, window, &app, &local);
+        for _ in 0..2 {
+            cx.update(|cx| app.update(cx, |app, cx| app.load_models(cx)));
+            wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
+            cx.read(|cx| {
+                assert_eq!(app.read(cx).selected, None);
+                assert_eq!(names(app.read(cx)), [CLOUD_MODEL]);
+            });
+            assert!(shows(cx, window, "retry-models"));
+        }
+        cx.update(|cx| app.update(cx, |app, cx| app.load_models(cx)));
+        wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
+        cx.read(|cx| assert_eq!(app.read(cx).selected, Some(local)));
+    }
+
+    #[gpui_kit::test]
+    async fn offers_the_cloud_without_picking_it(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        // The server goes away with its last answer, so one is left over.
+        let host = serve(vec![FAILURE, FAILURE]);
+        save_cloud_key(temp.path(), &host);
+        let (window, app) = open_at(cx, temp.path(), &host);
+        // Nothing to fix while it is still connecting.
+        assert!(!shows(cx, window, "retry-models"));
+        wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
+        cx.read(|cx| {
+            assert_eq!(app.read(cx).selected, None);
+            assert_eq!(names(app.read(cx)), [CLOUD_MODEL]);
+        });
+        pick_model(cx, window, &app, CLOUD_MODEL);
+        assert!(!shows(cx, window, "retry-models"));
+        // Its real limit is shown, once the provider has told it.
+        wait(cx, window, &app, |app, cx| {
+            app.context_usage(cx)
+                .is_some_and(|(_, _, _, limit, known)| known && limit == 1_000_000)
+        })
+        .await;
+    }
+
+    #[gpui_kit::test]
+    async fn turns_cloud_models_off_and_on(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        save_cloud_key(temp.path(), NOWHERE);
+        let (window, app) = open(cx, temp.path(), vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
+        pick_model(cx, window, &app, CLOUD_MODEL);
+        let all = cx.read(|cx| app.read(cx).model_list.len());
+        click(cx, window, "open-settings");
+        click(cx, window, "toggle-cloud");
+        click(cx, window, "cloud-options");
+        // Saving the rest doesn't turn it on again.
+        click(cx, window, "save-providers");
+        let saved = Store::new(temp.path().into()).load_settings().together;
+        assert!(!saved.enabled);
+        assert_eq!(saved.api_key, "test-key");
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.model_list.len(), all - 1);
+            assert_eq!(app.selected.as_ref(), Some(&app.local_models[0].name));
+        });
+        click(cx, window, "toggle-cloud");
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.model_list.len(), all);
+            // It is offered again, but it has to be picked.
+            assert!(!app.selected_in_cloud());
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui_kit::test]
+    async fn removing_an_image_model_keeps_the_others_as_they_are(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        save_cloud_key(&temp.path().join("chats"), NOWHERE);
+        let (window, app) = open_with_images(cx, temp.path(), vec![MODELS]).await;
+        let before = cx.read(|cx| app.read(cx).model_list.clone());
+        assert!(before.iter().any(|model| model.name == CLOUD_MODEL));
+        cx.update(|cx| {
+            let model = super::images::find("image/flux2-klein-4b").unwrap();
+            app.update(cx, |app, cx| app.remove_model(model, cx));
+            assert!(app.read(cx).removing.is_some());
+        });
+        wait(cx, window, &app, |app, _| app.removing.is_none()).await;
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.model_list, before);
+            assert!(app.local_models.iter().all(|m| m.provider.is_none()));
+        });
+    }
+
+    fn pick_model(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        app: &Entity<ChatApp>,
+        model: &str,
+    ) {
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| app.use_model(model.to_string(), window, cx));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

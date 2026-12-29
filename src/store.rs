@@ -10,7 +10,10 @@ use anyhow::{Context as _, Result};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::attach::{Body, Draft};
+use crate::{
+    attach::{Body, Draft},
+    providers::Together,
+};
 
 const MAX_TITLE_CHARS: usize = 60;
 /// A locally summarized title keeps to this many words before the char cap.
@@ -682,6 +685,9 @@ pub struct Settings {
     /// Instructions that go ahead of every chat.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub system_prompt: String,
+    /// Cloud models, served by Together AI or another OpenAI-compatible API.
+    #[serde(default)]
+    pub together: Together,
 }
 
 pub struct Store {

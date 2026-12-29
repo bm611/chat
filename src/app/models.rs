@@ -81,8 +81,45 @@ impl ChatApp {
             chat.data.model = key;
             self.save(&id, cx);
         }
+        self.describe_cloud(cx);
         self.focus_prompt(window, cx);
         cx.notify();
+    }
+
+    /// Ask the cloud provider how much its models take in, once one of them is
+    /// in use. Until then, it isn't contacted at all.
+    pub(super) fn describe_cloud(&mut self, cx: &mut Context<Self>) {
+        let missing = self.cloud_facts_request.is_none()
+            && self.model_list.iter().any(|model| {
+                Some(&model.name) == self.selected.as_ref()
+                    && model.provider.is_some()
+                    && !self.facts.contains_key(model)
+            });
+        let Some(client) = self.together.client().filter(|_| missing) else {
+            return;
+        };
+        let models = self.together.model_list();
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || tx.send(client.context_lengths()));
+        self.cloud_facts_request = Some(cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            this.update(cx, |this, cx| {
+                this.cloud_facts_request = None;
+                // Without an answer, the limit is simply not shown.
+                let Ok(Ok(lengths)) = result else { return };
+                for model in models {
+                    if let Some(length) = lengths.get(&model.name) {
+                        let facts = ModelFacts {
+                            context_length: Some(*length),
+                            ..ModelFacts::default()
+                        };
+                        this.facts.insert(model, facts);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Ask Ollama for what its list of models leaves out. Whatever it doesn't
@@ -91,7 +128,7 @@ impl ChatApp {
         let missing: Vec<ModelInfo> = self
             .model_list
             .iter()
-            .filter(|model| !self.facts.contains_key(model))
+            .filter(|model| model.provider.is_none() && !self.facts.contains_key(model))
             .cloned()
             .collect();
         if missing.is_empty() {
@@ -155,7 +192,7 @@ impl ChatApp {
         });
     }
 
-    fn remove_model(&mut self, model: &'static ImageModel, cx: &mut Context<Self>) {
+    pub(super) fn remove_model(&mut self, model: &'static ImageModel, cx: &mut Context<Self>) {
         let Some(studio) = self.studio.clone() else {
             return;
         };
@@ -170,7 +207,7 @@ impl ChatApp {
             let result = removed.await;
             this.update(cx, |this, cx| {
                 this.download_error = result.err().map(|err| (model, format!("{err:#}").into()));
-                this.set_models(this.model_list.clone());
+                this.refresh_available();
                 // Last, as it holds this very task.
                 this.removing = None;
                 cx.notify();
@@ -432,19 +469,27 @@ impl ChatApp {
             specs.push((LucideIcon::Zap, quantization, "Quantization"));
         }
         let name = display_name(&model.name);
-        let mut subtitle = vec!["Ollama".to_string()];
+        let cloud = model.provider.as_deref();
+        let mut subtitle = vec![cloud.unwrap_or("Ollama").to_string()];
         // What it goes by in a terminal, when that isn't its name here.
         let tag = model.name.trim_end_matches(":latest");
         if name != tag {
             subtitle.push(tag.into());
         }
         subtitle.extend(model.added().map(|date| format!("Added {date}")));
+        if let Some(provider) = cloud {
+            specs.push((LucideIcon::Cloud, provider.to_string(), "Served by"));
+        }
         Card {
             key: model.name.clone(),
             name: name.into(),
             subtitle: subtitle.join(" · "),
             description: description.into(),
-            badge: thinks.then(|| "Thinking".into()),
+            badge: match (thinks, cloud) {
+                (true, _) => Some("Thinking".into()),
+                (false, Some(_)) => Some("Cloud".into()),
+                (false, None) => None,
+            },
             installed: true,
             selected: self.selected.as_ref() == Some(&model.name),
             specs,
@@ -559,7 +604,7 @@ impl ChatApp {
                 .gap(px(8.))
                 .items_center()
                 .text_color(muted)
-                .child(Spinner::new().small())
+                .child(Waiting::new())
                 .child("Removing…")
                 .into_any_element();
         }

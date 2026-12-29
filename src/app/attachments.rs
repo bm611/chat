@@ -183,7 +183,7 @@ impl ChatApp {
                                         .items_center()
                                         .text_size(px(13.))
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(Spinner::new().small())
+                                        .child(Waiting::new())
                                         .child("Reading…"),
                                 )
                             }),

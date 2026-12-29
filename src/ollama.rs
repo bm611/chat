@@ -21,11 +21,11 @@ const DEFAULT_PORT: u16 = 11434;
 /// How much of each message is enough to name a chat after.
 const TITLE_EXCERPT_CHARS: usize = 1000;
 
-const SEARCH_TOOL: &str = "web_search";
+pub(crate) const SEARCH_TOOL: &str = "web_search";
 /// How often a model may search again after seeing results, and how much at
 /// once, before it has to answer.
-const MAX_SEARCH_ROUNDS: usize = 3;
-const MAX_SEARCHES_AT_ONCE: usize = 3;
+pub(crate) const MAX_SEARCH_ROUNDS: usize = 3;
+pub(crate) const MAX_SEARCHES_AT_ONCE: usize = 3;
 
 /// The least context Ollama gives a model, in tokens, unless it is asked for
 /// more. What doesn't fit is cut off without a word.
@@ -60,6 +60,9 @@ pub struct ModelInfo {
     pub details: ModelDetails,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// The cloud service that serves it, when it isn't an Ollama model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
@@ -271,12 +274,8 @@ impl Ollama {
         Ok(())
     }
 
-    /// Send the conversation and pass each piece of the reply to `on_event`.
-    /// Returning `false` from `on_event` hangs up, which stops the generation.
-    /// With `exa`, the model can search the web before it answers; only pass it
-    /// for models that can use tools. `images` is the folder with the attached
-    /// images, or `None` for models that can't see. Ends with how long the
-    /// reply took.
+    /// [`Self::chat_with`] the default options.
+    #[cfg(test)]
     pub fn chat(
         &self,
         model: &str,
@@ -295,7 +294,12 @@ impl Ollama {
         )
     }
 
-    /// Like [`Self::chat`], with prompt options and a system prompt.
+    /// Send the conversation and pass each piece of the reply to `on_event`.
+    /// Returning `false` from `on_event` hangs up, which stops the generation.
+    /// With `exa`, the model can search the web before it answers; only pass it
+    /// for models that can use tools. `images` is the folder with the attached
+    /// images, or `None` for models that can't see. Ends with how long the
+    /// reply took.
     pub fn chat_with(
         &self,
         model: &str,
@@ -363,35 +367,22 @@ impl Ollama {
                 "thinking": reply.thinking,
                 "tool_calls": reply.tool_calls,
             }));
-            for call in &reply.tool_calls {
+            let calls = reply.tool_calls.iter().map(|call| {
+                let query = call["function"]["arguments"]["query"].as_str();
+                (call["function"]["name"].as_str(), query)
+            });
+            let queries = calls
+                .map(|(name, query)| wanted_search(name.unwrap_or_default(), query))
+                .collect();
+            let started = Instant::now();
+            let results = search_all(exa, queries, &mut on_event);
+            stats.total_duration += started.elapsed().as_nanos() as u64;
+            let Some(results) = results else {
+                return Ok(stats);
+            };
+            for (call, result) in reply.tool_calls.iter().zip(results) {
                 let name = call["function"]["name"].as_str().unwrap_or_default();
-                let query = call["function"]["arguments"]["query"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .trim();
-                if name != SEARCH_TOOL || query.is_empty() {
-                    let problem = format!("Error: call {SEARCH_TOOL} with a query.");
-                    messages.push(tool_message(name, problem));
-                    continue;
-                }
-                if !on_event(ChatEvent::Searching(query.to_string())) {
-                    return Ok(stats);
-                }
-                let started = Instant::now();
-                let (pages, error) = match exa.search(query) {
-                    Ok(pages) => (pages, None),
-                    Err(err) => (Vec::new(), Some(format!("{err:#}"))),
-                };
-                stats.total_duration += started.elapsed().as_nanos() as u64;
-                let search = Search {
-                    query: query.to_string(),
-                    pages,
-                    error,
-                };
-                messages.push(tool_message(SEARCH_TOOL, describe(&search)));
-                if !on_event(ChatEvent::Searched(search)) {
-                    return Ok(stats);
-                }
+                messages.push(tool_message(name, result));
             }
             round += 1;
         }
@@ -452,16 +443,7 @@ impl Ollama {
         keep_context: bool,
         mut wanted: impl FnMut() -> bool,
     ) -> Result<String> {
-        let excerpt = |text: &str| text.chars().take(TITLE_EXCERPT_CHARS).collect::<String>();
-        // Small models echo a word count ("[4 words]"), so none is given.
-        let content = format!(
-            "<chat>\nUser: {}\n\nAssistant: {}\n</chat>\n\n\
-             Sum up what the user asked for as a short title, like a heading in a table of \
-             contents. Use the language of the chat. Answer with the title alone.",
-            excerpt(question),
-            excerpt(&store::strip_thinking(answer)),
-        );
-        let prompt = json!({ "role": Role::User, "content": content });
+        let prompt = json!({ "role": Role::User, "content": title_prompt(question, answer) });
         let mut options = json!({ "temperature": 0.3, "num_predict": 1024 });
         if keep_context && let Some(context) = self.loaded_context(model) {
             options["num_ctx"] = json!(context);
@@ -600,11 +582,24 @@ fn request_messages(
     request
 }
 
+/// The prompt that asks a model to name a chat.
+pub(crate) fn title_prompt(question: &str, answer: &str) -> String {
+    let excerpt = |text: &str| text.chars().take(TITLE_EXCERPT_CHARS).collect::<String>();
+    // Small models echo a word count ("[4 words]"), so none is given.
+    format!(
+        "<chat>\nUser: {}\n\nAssistant: {}\n</chat>\n\n\
+         Sum up what the user asked for as a short title, like a heading in a table of \
+         contents. Use the language of the chat. Answer with the title alone.",
+        excerpt(question),
+        excerpt(&store::strip_thinking(answer)),
+    )
+}
+
 fn tool_message(name: &str, content: String) -> Value {
     json!({ "role": "tool", "tool_name": name, "content": content })
 }
 
-fn search_tool() -> Value {
+pub(crate) fn search_tool() -> Value {
     // Models don't know the date, and search for news of years ago without it.
     let today = jiff::ZonedDateTime::now().date();
     json!({
@@ -626,8 +621,64 @@ fn search_tool() -> Value {
     })
 }
 
+/// What a tool call asks to search for, if it is a proper one.
+pub(crate) fn wanted_search(name: &str, query: Option<&str>) -> Option<String> {
+    let query = query.unwrap_or_default().trim();
+    (name == SEARCH_TOOL && !query.is_empty()).then(|| query.to_string())
+}
+
+/// Run the searches a model asked for all at once, and give what to tell it
+/// about each, in the same order. `None` means the reply is no longer wanted.
+pub(crate) fn search_all(
+    exa: &Exa,
+    queries: Vec<Option<String>>,
+    on_event: &mut impl FnMut(ChatEvent) -> bool,
+) -> Option<Vec<String>> {
+    for query in queries.iter().flatten() {
+        if !on_event(ChatEvent::Searching(query.clone())) {
+            return None;
+        }
+    }
+    let searches: Vec<Option<Search>> = std::thread::scope(|scope| {
+        let running: Vec<_> = queries
+            .into_iter()
+            .map(|query| query.map(|query| scope.spawn(move || search(exa, query))))
+            .collect();
+        let finish = |search: std::thread::ScopedJoinHandle<_>| {
+            search
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        };
+        running.into_iter().map(|s| s.map(finish)).collect()
+    });
+    let mut results = Vec::new();
+    for search in searches {
+        let Some(search) = search else {
+            results.push(format!("Error: call {SEARCH_TOOL} with a query."));
+            continue;
+        };
+        results.push(describe(&search));
+        if !on_event(ChatEvent::Searched(search)) {
+            return None;
+        }
+    }
+    Some(results)
+}
+
+fn search(exa: &Exa, query: String) -> Search {
+    let (pages, error) = match exa.search(&query) {
+        Ok(pages) => (pages, None),
+        Err(err) => (Vec::new(), Some(format!("{err:#}"))),
+    };
+    Search {
+        query,
+        pages,
+        error,
+    }
+}
+
 /// A search's outcome, written for the model.
-fn describe(search: &Search) -> String {
+pub(crate) fn describe(search: &Search) -> String {
     if let Some(error) = &search.error {
         return format!("The search failed: {error}. Tell the user that it did.");
     }
@@ -684,9 +735,14 @@ pub mod tests {
         r#"{"models":[{"name":"big:latest","context_length":32768}]}"#,
     );
 
+    const CLOUD_MODELS: (&str, &str) = (
+        "200 OK",
+        r#"[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1214","context_length":1000000}]"#,
+    );
+
     /// Serve `responses` in order, one per connection, and return the host.
-    /// Asking about a single model, or which are in memory, always works and
-    /// doesn't use one up.
+    /// Asking Ollama about a single model or which are in memory, or a cloud
+    /// provider for its models, always works and doesn't use one up.
     pub fn serve(responses: Vec<(&'static str, &'static str)>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let host = listener.local_addr().unwrap().to_string();
@@ -698,6 +754,8 @@ pub mod tests {
                     respond(stream, FACTS);
                 } else if line.starts_with("GET /api/ps ") {
                     respond(stream, RUNNING);
+                } else if line.starts_with("GET /v1/models ") {
+                    respond(stream, CLOUD_MODELS);
                 } else if let Some(response) = responses.next() {
                     respond(stream, response);
                 }
@@ -955,6 +1013,45 @@ pub mod tests {
             .map(|m| m["role"].as_str().unwrap())
             .collect();
         assert_eq!(roles, ["user", "assistant", "tool", "assistant", "user"]);
+    }
+
+    #[test]
+    fn searches_all_at_once() {
+        // Answers no search until every one of them has arrived.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let exa = Exa::at(&format!("http://{}", listener.local_addr().unwrap()), "key");
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut waiting = Vec::new();
+            while waiting.len() < 2 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        waiting.push(stream);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            let together = waiting.len();
+            for stream in waiting {
+                respond(stream, PAGES);
+            }
+            together
+        });
+        let mut found = Vec::new();
+        let queries = vec![Some("one".into()), None, Some("two".into())];
+        let results = search_all(&exa, queries, &mut |event| {
+            if let ChatEvent::Searched(search) = event {
+                found.push(search.query);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(found, ["one", "two"]);
+        assert_eq!(results.len(), 3);
+        assert!(results[1].starts_with("Error"), "{}", results[1]);
     }
 
     #[test]

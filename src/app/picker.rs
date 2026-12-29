@@ -28,13 +28,28 @@ impl ChatApp {
             (None, None) => "Select a model".into(),
         };
         let color = cx.theme().sidebar_foreground;
-        let (status, status_tip): (Hsla, &'static str) = if self.is_replying() {
-            (cx.theme().primary, "Generating a reply")
+        // Only what is out of the ordinary gets a mark.
+        let dot = |color: Hsla| {
+            div()
+                .flex_shrink_0()
+                .size(px(7.))
+                .rounded_full()
+                .bg(color)
+                .into_any_element()
+        };
+        let (mark, status_tip) = if self.selected_in_cloud() {
+            let icon = Icon::new(LucideIcon::Cloud)
+                .size(px(14.))
+                .text_color(cx.theme().muted_foreground);
+            (Some(icon.into_any_element()), "Runs in the cloud")
         } else {
             match self.models {
-                Models::Loading => (cx.theme().muted_foreground, "Connecting to Ollama"),
-                Models::Failed(_) => (cx.theme().danger, "Ollama isn’t connected"),
-                Models::Ready => (rgb(IDLE).into(), "Ready · running locally on this computer"),
+                Models::Loading => (
+                    Some(dot(cx.theme().muted_foreground)),
+                    "Connecting to Ollama",
+                ),
+                Models::Failed(_) => (Some(dot(cx.theme().danger)), "Ollama isn’t connected"),
+                Models::Ready => (None, "Runs in Ollama"),
             }
         };
         let picker_tip: SharedString = format!("{name} · {status_tip}. Choose a model").into();
@@ -61,7 +76,7 @@ impl ChatApp {
                             .text_size(px(13.))
                             .font_medium()
                             .text_color(color)
-                            .child(div().flex_shrink_0().size(px(7.)).rounded_full().bg(status))
+                            .children(mark)
                             .child(div().max_w(px(160.)).truncate().child(name))
                             .child(Icon::new(LucideIcon::ChevronDown).size(px(14.))),
                     ),
@@ -255,6 +270,9 @@ impl ChatApp {
     }
 
     fn chat_model_detail(&self, model: &ModelInfo) -> String {
+        if let Some(provider) = &model.provider {
+            return provider.clone();
+        }
         let quantization = model.details.quantization_level.trim().to_uppercase();
         let size = (model.size > 0).then(|| images::bytes_label(model.size));
         let parts = [self.parameters(model), Some(quantization), size];

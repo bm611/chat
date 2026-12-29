@@ -1,6 +1,7 @@
 //! Web search through [Exa](https://exa.ai), for models that can call tools.
 
 use std::{
+    collections::HashMap,
     io::{BufRead as _, BufReader, IsTerminal as _},
     process::{Command, Stdio},
     sync::mpsc,
@@ -14,7 +15,8 @@ use serde_json::json;
 use crate::store::Page;
 
 const ENDPOINT: &str = "https://api.exa.ai/search";
-const KEY_VAR: &str = "EXA_API_KEY";
+/// Where the key for Exa is kept.
+pub const KEY_VAR: &str = "EXA_API_KEY";
 
 /// Ollama often gives a model only 4096 tokens of context. This many pages of
 /// this length take up about a quarter of that.
@@ -108,46 +110,65 @@ impl From<FoundPage> for Page {
     }
 }
 
-/// The Exa key from the environment. An app opened from the Dock or Spotlight
-/// doesn't get what the shell's startup files export, so the shell is asked.
-/// That can take a second or more: don't call this on the main thread.
-pub fn find_key() -> Option<String> {
+/// The keys in these environment variables. An app opened from the Dock or
+/// Spotlight doesn't get what the shell's startup files export, so the shell is
+/// asked for the ones that are missing. That can take a second or more: don't
+/// call this on the main thread.
+pub fn find_keys<const N: usize>(names: [&'static str; N]) -> [Option<String>; N] {
     let usable = |key: String| Some(key.trim().to_string()).filter(|key| !key.is_empty());
-    if let Some(key) = std::env::var(KEY_VAR).ok().and_then(usable) {
-        return Some(key);
-    }
+    let mut keys = names.map(|name| std::env::var(name).ok().and_then(usable));
     // In a terminal the environment is already the shell's, and an interactive
     // shell in the background would fight over the terminal.
-    if !cfg!(unix) || std::io::stdin().is_terminal() {
-        return None;
+    if keys.iter().all(Option::is_some) || !cfg!(unix) || std::io::stdin().is_terminal() {
+        return keys;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    ask_shell(&shell).and_then(usable)
+    let mut found = ask_shell(&shell, &names);
+    for (key, name) in keys.iter_mut().zip(names) {
+        if key.is_none() {
+            *key = found.remove(name).and_then(usable);
+        }
+    }
+    keys
 }
 
-fn ask_shell(shell: &str) -> Option<String> {
-    // Startup files print things too, so the answer is marked.
-    let marker = format!("chat:{KEY_VAR}=");
-    let mut child = Command::new(shell)
-        .args(["-ilc", &format!("printf '\\n{marker}%s\\n' \"${KEY_VAR}\"")])
+fn ask_shell(shell: &str, names: &[&'static str]) -> HashMap<&'static str, String> {
+    // Startup files print things too, so the answers are marked.
+    let script: String = names
+        .iter()
+        .map(|name| format!("printf '\\nchat:{name}=%s\\n' \"${name}\"\n"))
+        .collect();
+    let Ok(mut child) = Command::new(shell)
+        .args(["-ilc", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let lines = BufReader::new(child.stdout.take()?).lines();
+    else {
+        return HashMap::new();
+    };
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let key = lines
-            .map_while(Result::ok)
-            .find_map(|line| line.strip_prefix(&marker).map(str::to_string));
-        tx.send(key).ok();
-    });
+    if let Some(output) = child.stdout.take() {
+        let names = names.to_vec();
+        std::thread::spawn(move || {
+            let answers = BufReader::new(output)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| {
+                    let (name, key) = line.strip_prefix("chat:")?.split_once('=')?;
+                    let name = names.iter().find(|known| **known == name)?;
+                    Some((*name, key.to_string()))
+                })
+                .take(names.len())
+                .collect();
+            tx.send(answers).ok();
+        });
+    }
     // A startup file that waits for something shouldn't leave a shell behind.
-    let key = rx.recv_timeout(Duration::from_secs(10)).ok().flatten();
+    let keys = rx.recv_timeout(Duration::from_secs(10));
     child.kill().ok();
     child.wait().ok();
-    key
+    keys.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -212,18 +233,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn finds_the_key_among_other_shell_output() {
+    fn finds_the_keys_among_other_shell_output() {
         use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
 
         let temp = tempfile::tempdir().unwrap();
         let shell = temp.path().join("shell");
         std::fs::write(
             &shell,
-            "#!/bin/sh\nprintf 'Welcome!'\nEXA_API_KEY=secret\neval \"$2\"\n",
+            "#!/bin/sh\nprintf 'Welcome!'\nEXA_API_KEY=secret\nOTHER_KEY=a=b\neval \"$2\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&shell, Permissions::from_mode(0o755)).unwrap();
-        let key = ask_shell(shell.to_str().unwrap());
-        assert_eq!(key.as_deref(), Some("secret"));
+        let names = [KEY_VAR, "OTHER_KEY", "CHAT_UNSET_KEY"];
+        let keys = ask_shell(shell.to_str().unwrap(), &names);
+        assert_eq!(keys[KEY_VAR], "secret");
+        assert_eq!(keys["OTHER_KEY"], "a=b");
+        assert_eq!(keys["CHAT_UNSET_KEY"], "");
+        assert!(ask_shell("/no/such/shell", &names).is_empty());
     }
 }

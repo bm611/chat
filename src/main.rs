@@ -3,6 +3,7 @@ mod attach;
 mod images;
 mod markdown;
 mod ollama;
+mod providers;
 mod store;
 mod theme;
 mod usage;
@@ -83,7 +84,7 @@ fn main() {
             gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     let mut app = ChatApp::new(store, ollama, window, cx);
-                    app.find_exa(cx);
+                    app.find_keys(cx);
                     app.find_studio();
                     app.watch_usage(cx);
                     app

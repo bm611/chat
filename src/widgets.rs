@@ -21,8 +21,84 @@ const LOGO: [f32; 9] = [0.25, 0.7, 0., 0.7, 1., 0.65, 0., 0.65, 0.25];
 /// Colors that tell models apart.
 const TINTS: [u32; 5] = [0x4285f4, 0x5bb974, 0xd96570, 0xe8a33d, 0x9b72cb];
 
+/// How often things that show the app is waiting move. Animating them on every
+/// frame redraws the whole window at the full rate of the display, which can
+/// keep the main thread so busy that what is waited for doesn't get through.
+const TICK: Duration = Duration::from_millis(100);
+
 /// How long a button shows that it copied something.
 const COPIED_FOR: Duration = Duration::from_secs(2);
+
+/// Counts while the element using it is on screen.
+struct Ticker {
+    count: usize,
+    _task: Task<()>,
+}
+
+impl Ticker {
+    /// How many ticks the element with this id has been on screen.
+    fn count(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> usize {
+        let ticker = window.use_keyed_state(id, cx, |_, cx| Self {
+            count: 0,
+            _task: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(TICK).await;
+                    let ticked = this.update(cx, |this: &mut Self, cx| {
+                        if !cx.reduce_motion() {
+                            this.count += 1;
+                            cx.notify();
+                        }
+                    });
+                    if ticked.is_err() {
+                        break;
+                    }
+                }
+            }),
+        });
+        ticker.read(cx).count
+    }
+}
+
+/// Shows that something is going on, one spoke at a time.
+#[derive(IntoElement)]
+pub struct Waiting {
+    size: Pixels,
+}
+
+impl Waiting {
+    pub fn new() -> Self {
+        Self { size: px(14.) }
+    }
+
+    pub fn small(mut self) -> Self {
+        self.size = px(12.);
+        self
+    }
+}
+
+impl RenderOnce for Waiting {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // The icon has eight spokes.
+        let turn = (Ticker::count("waiting", window, cx) % 8) as f32 / 8.;
+        div().flex_shrink_0().child(
+            Icon::new(LucideIcon::Loader)
+                .size(self.size)
+                .transform(Transformation::rotate(percentage(turn))),
+        )
+    }
+}
+
+/// Fades an element in and out, while what goes in its place is made.
+#[derive(IntoElement)]
+pub struct Pulse(pub Div);
+
+impl RenderOnce for Pulse {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Two seconds from one peak to the next.
+        let phase = Ticker::count("pulse", window, cx) as f32 / 20. * std::f32::consts::TAU;
+        self.0.opacity(0.625 + 0.275 * phase.cos())
+    }
+}
 
 pub fn logo(size: f32) -> impl IntoElement {
     pixels(size, BRAND, LOGO)
@@ -267,6 +343,35 @@ pub fn main_button(
         .text_color(text)
         .icon(Icon::new(icon).size(px(16.)).text_color(text))
         .label(label)
+}
+
+/// The one thing to do with a prompt, as an icon in a circle. It is only in
+/// color when it can be used.
+pub fn round_button(
+    id: &'static str,
+    icon: LucideIcon,
+    label: &'static str,
+    enabled: bool,
+    cx: &App,
+) -> Button {
+    let color = if enabled {
+        cx.theme().primary_foreground
+    } else {
+        cx.theme().secondary_foreground
+    };
+    Button::new(id)
+        .map(|this| {
+            if enabled {
+                this.primary()
+            } else {
+                this.secondary()
+            }
+        })
+        .flex_shrink_0()
+        .size(px(36.))
+        .rounded(ButtonRounded::Size(px(18.)))
+        .icon(Icon::new(icon).size(px(17.)).text_color(color))
+        .accessibility_label(label)
 }
 
 /// An icon with nothing around it until it is hovered.
