@@ -138,7 +138,7 @@ impl ChatApp {
                 .collect(),
             None => Vec::new(),
         };
-        // There is no room for the steps, which the sheet with every model has.
+        // There is no room for the steps, which the models page has.
         let note = match &self.models {
             _ if !self.model_list.is_empty() => None,
             Models::Loading => Some("Connecting to Ollama…"),
@@ -209,9 +209,9 @@ impl ChatApp {
                     .aria_label("Manage models")
                     .child(Icon::new(LucideIcon::LayoutGrid).size(px(16.)))
                     .child("Manage models…")
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.set_picker_open(false, cx);
-                        this.open_models(false, window, cx);
+                        this.open_models(false, cx);
                     })),
             )
     }
@@ -263,7 +263,7 @@ impl ChatApp {
                     this.use_model(key.clone(), window, cx);
                 } else {
                     // Where it can be downloaded.
-                    this.open_models(true, window, cx);
+                    this.open_models(true, cx);
                 }
             }))
             .into_any_element()

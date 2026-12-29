@@ -61,8 +61,6 @@ pub const SELECTED: Surface = Surface {
 /// For headings, in the one weight it has.
 pub const DISPLAY_FONT: &str = "Faculty Glyphic";
 
-/// The orange of the logo.
-pub const BRAND: u32 = 0xd15233;
 /// The dot beside a chat that isn't busy.
 pub const IDLE: u32 = 0x5bb974;
 

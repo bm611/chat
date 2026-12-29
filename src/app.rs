@@ -46,7 +46,7 @@ use gpui_kit::{
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
-use self::{library::LibraryItem, settings::Provider};
+use self::{library::LibraryItem, models::ModelsTab, settings::Provider};
 use crate::{
     KEY_CONTEXT, NewChat, OpenSettings, SearchChats, StopGenerating, ToggleSidebar,
     attach::{Body, Draft},
@@ -61,7 +61,7 @@ use crate::{
     theme::{ACTIVE_ROW, BUBBLE, COMPOSER, DISPLAY_FONT, HOVERED_ROW, IDLE},
     usage::{Meter, Usage},
     web::{self, Exa},
-    widgets::{CopyButton, Pulse, Waiting, chip, icon_button, logo, main_button, round_button},
+    widgets::{CopyButton, Pulse, Waiting, chip, icon_button, main_button, round_button},
 };
 
 const CONTENT_WIDTH: Pixels = px(768.);
@@ -210,6 +210,7 @@ fn display_name(name: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Chat,
+    Models,
     Library,
     Settings,
 }
@@ -262,6 +263,7 @@ pub struct ChatApp {
     picker_open: bool,
     picker_focus: FocusHandle,
     models_scroll: ScrollHandle,
+    models_tab: ModelsTab,
     input: Entity<TextareaState>,
     /// The chat whose title is being edited inline, if any.
     renaming: Option<String>,
@@ -441,6 +443,7 @@ impl ChatApp {
             picker_open: false,
             picker_focus: cx.focus_handle(),
             models_scroll: ScrollHandle::new(),
+            models_tab: ModelsTab::Local,
             input,
             renaming: None,
             rename,
@@ -1727,7 +1730,7 @@ impl ChatApp {
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match self.page {
             // These have a heading of their own.
-            Page::Settings | Page::Library => Some(String::new()),
+            Page::Settings | Page::Library | Page::Models => Some(String::new()),
             Page::Chat => self.current_chat().map(|chat| chat.data.display_title()),
         };
         let padding = if cfg!(target_os = "macos") && !window.is_fullscreen() {
@@ -1927,8 +1930,15 @@ impl ChatApp {
                             ),
                     )
                     .child(
-                        nav_row("open-models", LucideIcon::Boxes, "Models", false, cx).on_click(
-                            cx.listener(|this, _, window, cx| this.open_models(false, window, cx)),
+                        nav_row(
+                            "open-models",
+                            LucideIcon::Boxes,
+                            "Models",
+                            self.page == Page::Models,
+                            cx,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_models(window, cx)),
                         ),
                     )
                     .child(
@@ -2728,7 +2738,7 @@ impl ChatApp {
         };
         // Someone here to make images can do without a chat model.
         let help = match &self.models {
-            Models::Ready if has_models => None,
+            Models::Ready if has_models || !self.model_list.is_empty() => None,
             Models::Failed(_) if self.selected_in_cloud() => None,
             _ => self.render_ollama_help(["get-ollama", "copy-pull", "retry-models"], cx),
         };
@@ -2781,7 +2791,7 @@ impl ChatApp {
     ) -> Option<AnyElement> {
         let failed = match &self.models {
             Models::Failed(_) => true,
-            Models::Ready if self.model_list.is_empty() => false,
+            Models::Ready if self.local_models.is_empty() => false,
             _ => return None,
         };
         let step = if failed {
@@ -3619,6 +3629,8 @@ impl Render for ChatApp {
                             this.child(self.render_settings(cx))
                         } else if self.page == Page::Library {
                             this.child(self.render_library(window, cx))
+                        } else if self.page == Page::Models {
+                            this.child(self.render_models(window, cx))
                         } else if self.current.is_some() {
                             this.child(self.render_messages(cx))
                                 .child(self.render_composer(cx))
@@ -3780,8 +3792,9 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| {
-            assert!(window.has_active_dialog(cx));
             window.render_frame(cx);
+            assert!(window.try_find("models-page").is_some());
+            assert!(!window.has_active_dialog(cx));
         })
         .unwrap();
     }
@@ -3836,12 +3849,8 @@ mod tests {
             app.update(cx, |app, _| app.selected = Some("b:7b".into()));
         });
         let close = |cx: &mut TestAppContext| {
-            cx.update_window(window.into(), |_, window, cx| {
-                window.press("escape", cx);
-                assert!(!window.has_active_dialog(cx));
-            })
-            .unwrap();
-            cx.run_until_parked();
+            click(cx, window, "open-models");
+            assert!(!shows(cx, window, "models-page") && shows(cx, window, "composer"));
         };
         let answered = |app: &ChatApp, _: &gpui_kit::App| app.models_request.is_none();
         let check = |cx: &mut TestAppContext, expected: &[&str]| {
@@ -3971,7 +3980,7 @@ mod tests {
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some(super::PULL_COMMAND));
 
-        // The sheet with every model has the same steps, and those for images.
+        // The models page has the same steps, and those for images.
         open_models(cx, window);
         wait(cx, window, &app, answered).await;
         assert!(shows(cx, window, "models-copy-pull"));
@@ -4942,6 +4951,71 @@ mod tests {
     }
 
     const CLOUD_MODEL: &str = super::providers::TOGETHER_MODEL;
+    /// Its card on the models page.
+    const CLOUD_CARD: &str = "model-deepseek-ai/DeepSeek-V4.1-Flash-1214";
+
+    fn show_tab(cx: &mut TestAppContext, window: WindowHandle<Root>, ix: usize) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.within("models-tabs").click(ix, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    async fn keeps_local_and_cloud_models_apart(cx: &mut TestAppContext) {
+        let none = ("200 OK", r#"{"models":[]}"#);
+        let temp = tempfile::tempdir().unwrap();
+        save_cloud_key(temp.path(), NOWHERE);
+        let responses = vec![MODELS, MODELS, MODELS, none, none];
+        let (window, app) = open(cx, temp.path(), responses);
+        let answered = |app: &ChatApp, _: &gpui_kit::App| app.models_request.is_none();
+        wait(cx, window, &app, answered).await;
+        let (local, cloud) = ("model-a:latest", CLOUD_CARD);
+
+        open_models(cx, window);
+        wait(cx, window, &app, answered).await;
+        assert!(shows(cx, window, local) && !shows(cx, window, cloud));
+        assert!(shows(cx, window, "models-image-setup"));
+        show_tab(cx, window, 1);
+        assert!(!shows(cx, window, local) && shows(cx, window, cloud));
+        assert!(!shows(cx, window, "models-image-setup"));
+        show_tab(cx, window, 0);
+        assert!(shows(cx, window, local) && !shows(cx, window, cloud));
+
+        // It opens where the model in use is.
+        pick_model(cx, window, &app, CLOUD_MODEL);
+        click(cx, window, "open-models");
+        open_models(cx, window);
+        wait(cx, window, &app, answered).await;
+        assert!(shows(cx, window, cloud));
+
+        // Having cloud models doesn't hide that there are none in Ollama.
+        click(cx, window, "open-models");
+        open_models(cx, window);
+        wait(cx, window, &app, answered).await;
+        show_tab(cx, window, 0);
+        assert!(shows(cx, window, "models-copy-pull"));
+    }
+
+    #[gpui_kit::test]
+    async fn the_cloud_tab_leads_to_its_settings(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        // Turned off, so that a key in the environment makes no difference.
+        save_cloud_key(temp.path(), NOWHERE);
+        let store = Store::new(temp.path().into());
+        let mut settings = store.load_settings();
+        settings.together.enabled = false;
+        store.save_settings(&settings).unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS, MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        open_models(cx, window);
+        show_tab(cx, window, 1);
+        assert!(!shows(cx, window, CLOUD_CARD));
+        click(cx, window, "models-cloud-settings");
+        assert!(shows(cx, window, "settings-page") && shows(cx, window, "save-providers"));
+    }
 
     #[gpui_kit::test]
     async fn never_moves_to_the_cloud_unasked(cx: &mut TestAppContext) {
@@ -5512,10 +5586,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open_with_images(cx, temp.path(), vec![MODELS; 5]).await;
         let answered = |app: &ChatApp, _: &gpui_kit::App| app.models_request.is_none();
-        let dialog = |cx: &mut TestAppContext| {
-            cx.update_window(window.into(), |_, window, cx| window.has_active_dialog(cx))
-                .unwrap()
-        };
         let types = |cx: &mut TestAppContext, text: &str, expected: &str| {
             cx.update_window(window.into(), |_, window, cx| {
                 window.input(text, cx);
@@ -5528,7 +5598,7 @@ mod tests {
         wait(cx, window, &app, answered).await;
         assert!(shows(cx, window, "pick-a:latest"));
         click(cx, window, "pick-b:7b");
-        assert!(!shows(cx, window, "picker") && !dialog(cx));
+        assert!(!shows(cx, window, "picker") && !shows(cx, window, "models-page"));
         cx.read(|cx| assert_eq!(app.read(cx).selected.as_deref(), Some("b:7b")));
         types(cx, "Hello", "Hello");
 
@@ -5568,7 +5638,7 @@ mod tests {
             click(cx, window, "model-picker");
             wait(cx, window, &app, answered).await;
             click(cx, window, id);
-            assert!(!shows(cx, window, "picker") && dialog(cx));
+            assert!(!shows(cx, window, "picker") && shows(cx, window, "models-page"));
             cx.update_window(window.into(), |_, window, cx| {
                 window.render_frame(cx);
                 let (top, bottom) = {
@@ -5577,11 +5647,10 @@ mod tests {
                 };
                 let bounds = window.find(seen).bounds();
                 assert!(bounds.top() >= top && bounds.top() < bottom, "{bounds:?}");
-                window.press("escape", cx);
             })
             .unwrap();
-            cx.run_until_parked();
-            assert!(!dialog(cx));
+            click(cx, window, "open-models");
+            assert!(!shows(cx, window, "models-page"));
         }
         cx.read(|cx| assert_eq!(app.read(cx).selected.as_deref(), Some("b:7b")));
     }
@@ -5667,7 +5736,8 @@ mod tests {
         wait(cx, window, &app, |app, _| app.models_request.is_none()).await;
         click(cx, window, "use-b:7b");
         cx.update_window(window.into(), |_, window, cx| {
-            assert!(!window.has_active_dialog(cx));
+            window.render_frame(cx);
+            assert!(window.try_find("models-page").is_none());
             window.input("Hello", cx);
             let app = app.read(cx);
             assert_eq!(app.selected.as_deref(), Some("b:7b"));
@@ -5679,7 +5749,7 @@ mod tests {
 
         // So does closing it without picking one.
         open_models(cx, window);
-        click(cx, window, "models-done");
+        click(cx, window, "open-models");
         cx.update_window(window.into(), |_, window, cx| {
             window.input(" you", cx);
             assert_eq!(app.read(cx).input.read(cx).value(), "Hello you");
@@ -5726,7 +5796,7 @@ mod tests {
         cx.read(|cx| assert!(app.read(cx).download_error.is_none()));
         // It is still selected, but has to be downloaded to be used again.
         assert!(shows(cx, window, "get-image/flux2-klein-4b"));
-        click(cx, window, "models-done");
+        click(cx, window, "open-models");
         assert!(shows(cx, window, "download-model"));
     }
 
@@ -5742,8 +5812,9 @@ mod tests {
             cx.run_until_parked();
             cx.update_window(window.into(), |_, window, cx| {
                 window.render_frame(cx);
-                for id in ["close-models", "models-done"] {
-                    let bounds = window.find(id).bounds();
+                let chip = window.find("show-models").bounds();
+                let tab = window.within("models-tabs").find(1usize).bounds();
+                for (id, bounds) in [("chip", chip), ("tab", tab)] {
                     assert!(
                         bounds.top() >= px(0.)
                             && bounds.bottom() <= px(height)

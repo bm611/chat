@@ -13,10 +13,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::theme::{BRAND, SELECTED};
-
-/// The strength of each pixel in the logo, row by row.
-const LOGO: [f32; 9] = [0.25, 0.7, 0., 0.7, 1., 0.65, 0., 0.65, 0.25];
+use crate::theme::SELECTED;
 
 /// Colors that tell models apart.
 const TINTS: [u32; 5] = [0x4285f4, 0x5bb974, 0xd96570, 0xe8a33d, 0x9b72cb];
@@ -98,10 +95,6 @@ impl RenderOnce for Pulse {
         let phase = Ticker::count("pulse", window, cx) as f32 / 20. * std::f32::consts::TAU;
         self.0.opacity(0.625 + 0.275 * phase.cos())
     }
-}
-
-pub fn logo(size: f32) -> impl IntoElement {
-    pixels(size, BRAND, LOGO)
 }
 
 /// A stream of numbers that is always the same for a name.

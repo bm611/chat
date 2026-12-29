@@ -121,8 +121,9 @@ more. They don't need Ollama. To set them up:
    (4.6 GB) or Z-Image Turbo (5.9 GB). They come from Hugging Face.
 
 Click the model's name in the prompt box to switch between models, the ones for
-chatting and the ones for images. **Models** shows them in detail, and is where
-image models are removed. If [OpenPixel](https://github.com/bm611/openpixel) has
+chatting and the ones for images. **Models** shows them in detail, with a tab for
+the ones on your computer and one for the cloud, and is where image models are
+removed. If [OpenPixel](https://github.com/bm611/openpixel) has
 been used on the Mac, its models are shared rather than downloaded again.
 
 A shared model that is removed is gone from OpenPixel as well.
@@ -168,7 +169,7 @@ clicking one opens its chat. Deleting a chat deletes its images.
 - `src/app/attachments.rs`, `src/attach.rs`: attached files, and reading them
 - `src/app/library.rs`: the images of every chat
 - `src/app/sources.rs`: the web searches and sources of a reply
-- `src/widgets.rs`: the logo, chips and buttons
+- `src/widgets.rs`: chips, buttons and the look of each model
 - `src/theme.rs`, `assets/theme-*.json`: fonts, and the light and dark colours
   the app switches between with the system
 - `src/ollama.rs`: the Ollama client

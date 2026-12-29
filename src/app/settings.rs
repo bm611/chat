@@ -27,6 +27,14 @@ impl ChatApp {
         cx.notify();
     }
 
+    /// Show the settings with the options of the cloud provider open.
+    pub(super) fn open_cloud_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_settings_inputs(window, cx);
+        self.open_provider = Some(Provider::Cloud);
+        self.page = Page::Settings;
+        cx.notify();
+    }
+
     /// Show what is saved, forgetting what was typed and not saved.
     fn reset_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let host = self.saved_host();
