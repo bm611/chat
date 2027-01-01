@@ -71,6 +71,12 @@ model is asked for a shorter title.
 Math in a reply is typeset, whether it is written between `\( \)`, `\[ \]` or
 dollar signs. Selecting a formula copies its LaTeX.
 
+[Mermaid](https://mermaid.js.org) code in a reply is drawn as a diagram once all of
+it is there: flowcharts, sequence diagrams, timelines, pie charts and more. Ask
+for a diagram if a model doesn't make one by itself. The button on it copies the
+code. Code with a mistake in it stays code. Links and images in diagrams are left
+out.
+
 Click **+** below the prompt to attach images, PDFs and text files, code
 included. Only models with vision can see images; any model can read the rest.
 What is sent of a PDF is its text, so pages that were scanned have to be attached
@@ -168,6 +174,8 @@ clicking one opens its chat. Deleting a chat deletes its images.
 - `src/app.rs`: the window and its state
 - `src/markdown.rs`: how replies and code blocks are drawn
 - `src/math.rs`, `src/math/`: finding the math in a reply, and typesetting it
+- `src/diagram.rs`, `src/diagram/`: drawing Mermaid, with
+  [Pele](https://pele.run) from `assets/pele`
 - `src/app/picker.rs`, `src/app/models.rs`: the model picker, and the models in
   detail
 - `src/app/attachments.rs`, `src/attach.rs`: attached files, and reading them
@@ -202,5 +210,6 @@ the `ratex-katex-fonts` crate. All are under the SIL Open Font License; see
 
 ## License
 
-[MIT](LICENSE). The fonts have their own license, as above. Models aren't part
+[MIT](LICENSE). The fonts have their own license, as above, and so does Pele, in
+`assets/pele`. Models aren't part
 of the app, and each comes with its own terms.

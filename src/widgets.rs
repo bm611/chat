@@ -12,7 +12,9 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
         button::{Button, ButtonRounded, ButtonVariants as _},
-        h_flex, v_flex,
+        h_flex,
+        scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
+        v_flex,
     },
     prelude::FluentBuilder as _,
     *,
@@ -41,6 +43,48 @@ static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// How long a button shows that it copied something.
 const COPIED_FOR: Duration = Duration::from_secs(2);
+
+/// Scrolls to the side what is too wide for a reply. `id` must be unique in it.
+pub fn sideways(
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let id = id.into();
+    let scroll = window
+        .use_keyed_state((id.clone(), "scroll"), cx, |_, _| ScrollHandle::default())
+        .read(cx)
+        .clone();
+    // Clipped rather than scrolling, and moved by a mask: a scrolling element
+    // would take the wheel from the conversation around it.
+    div()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .relative()
+        .py(px(2.))
+        .child(
+            div()
+                .id("scroll")
+                .flex()
+                .w_full()
+                .overflow_x_hidden()
+                .track_scroll(&scroll)
+                // Room for the scrollbar under what needs one.
+                .pt(px(6.))
+                .pb(px(14.))
+                .child(content),
+        )
+        .child(ScrollableMask::new(Axis::Horizontal, &scroll).id("mask"))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                // Always, so it shows that there is more to the side.
+                .child(Scrollbar::horizontal(&scroll).mode(ScrollbarMode::Always)),
+        )
+}
 
 /// Draws the element using it again as time goes by, while it is on screen.
 ///

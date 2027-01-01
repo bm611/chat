@@ -1,5 +1,5 @@
-//! Model replies: Markdown, with a header bar on each code block and math
-//! typeset.
+//! Model replies: Markdown, with a header bar on each code block, and math and
+//! diagrams drawn.
 
 use std::{borrow::Cow, sync::LazyLock};
 
@@ -15,13 +15,15 @@ use gpui_kit::{
     *,
 };
 
-use crate::math;
+use crate::{diagram, math};
 
 const CODE_BLOCK: &str = "chat-code-block";
 
 struct Code {
     lang: SharedString,
     text: SharedString,
+    /// Whether all of it is there.
+    closed: bool,
 }
 
 /// Shared, so a view recognizes the same extensions on every frame.
@@ -29,16 +31,18 @@ static EXTENSIONS: LazyLock<MarkdownExtensions> = LazyLock::new(|| {
     math::extend(MarkdownExtensions::default())
         .block_parser(|node, cx| {
             let Node::Code(code) = node else { return None };
+            let source = cx.node_source(node).unwrap_or_default();
             Some(
                 MarkdownNode::new(
                     CODE_BLOCK,
                     Code {
                         lang: code.lang.clone().unwrap_or_default().into(),
                         text: code.value.clone().into(),
+                        closed: is_closed(source),
                     },
                 )
                 .text(code.value.clone())
-                .markdown(cx.node_source(node).unwrap_or_default().to_string()),
+                .markdown(source.to_string()),
             )
         })
         .block_renderer(CODE_BLOCK, render_code_block)
@@ -62,12 +66,29 @@ pub fn reply(id: SharedString, text: String, streaming: bool, cx: &App) -> TextV
         .selectable(true)
 }
 
-fn render_code_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> AnyElement {
+/// Whether a block ends with a fence of its own, and not with the reply so far.
+fn is_closed(source: &str) -> bool {
+    source
+        .trim_end()
+        .rsplit_once('\n')
+        .is_some_and(|(_, last)| {
+            // The block may be in a list or a quote.
+            let fence = last.trim_start_matches([' ', '\t', '>']);
+            fence.len() >= 3
+                && (fence.trim_matches('`').is_empty() || fence.trim_matches('~').is_empty())
+        })
+}
+
+fn render_code_block(node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement {
     let Some(code) = node.data::<Code>() else {
         return Empty.into_any_element();
     };
     // Blocks in one reply are told apart by where they start.
     let start = node.source_range().map_or(0, |range| range.start);
+    let diagram = (code.closed && diagram::is_mermaid(&code.lang))
+        .then(|| diagram::render(start, &code.text, window, cx))
+        .flatten();
+    let is_diagram = diagram.is_some();
     let border = cx.theme().border;
     v_flex()
         .id(("code", start))
@@ -76,7 +97,8 @@ fn render_code_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> AnyEl
         .rounded(px(12.))
         .border_1()
         .border_color(border)
-        .bg(cx.theme().muted)
+        // Diagrams are drawn for the background of the chat.
+        .when(!is_diagram, |this| this.bg(cx.theme().muted))
         .child(
             h_flex()
                 .h(px(28.))
@@ -89,7 +111,7 @@ fn render_code_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> AnyEl
                 .child(code.lang.clone())
                 .child(Clipboard::new("copy").xsmall().value(code.text.clone())),
         )
-        .child(
+        .child(diagram.unwrap_or_else(|| {
             // A plain fenced block inside draws the highlighted, selectable code.
             TextView::markdown("text", fenced(code))
                 .style(
@@ -103,8 +125,9 @@ fn render_code_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> AnyEl
                 )
                 // Replaces the built-in language label, which the header shows.
                 .code_block_actions(|_, _, _| Empty)
-                .selectable(true),
-        )
+                .selectable(true)
+                .into_any_element()
+        }))
         .when(code.text.is_empty(), |this| this.min_h(px(56.)))
         .into_any_element()
 }
@@ -126,7 +149,7 @@ fn fenced(code: &Code) -> String {
 #[cfg(test)]
 mod tests {
     // Not `*`: that would bring in GPUI's own `test` macro.
-    use super::{Code, fenced, reply};
+    use super::{Code, fenced, is_closed, reply};
     use gpui_kit::{
         AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _,
         TestAppContext, Window,
@@ -167,12 +190,60 @@ mod tests {
         .unwrap();
     }
 
+    /// From a reply's text to a diagram in the window, by way of its thread.
+    #[gpui_kit::test]
+    async fn replies_draw_their_diagrams(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let window = cx.open_window(size(px(800.), px(600.)), |window, cx| {
+            let view = cx.new(|_| {
+                Reply(concat!(
+                    "```mermaid\nflowchart LR\nA --> B\n```\n\n",
+                    "```mermaid\nflowchart LR\nA[oops --> B\n```\n\n",
+                    "```mermaid\nflowchart LR\nC --> D",
+                ))
+            });
+            Root::new(view, window, cx)
+        });
+        let shows = |cx: &mut TestAppContext, source: &str| {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let label = format!("Diagram: {source}");
+                window.try_find_by_label(&label).is_some()
+            })
+            .unwrap()
+        };
+        let started = std::time::Instant::now();
+        while !shows(cx, "flowchart LR\nA --> B") {
+            assert!(started.elapsed().as_secs() < 20, "the diagram isn't drawn");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // What is wrong or unfinished stays code.
+        assert!(!shows(cx, "flowchart LR\nA[oops --> B"));
+        assert!(!shows(cx, "flowchart LR\nC --> D"));
+    }
+
+    #[test]
+    fn knows_when_a_block_is_closed() {
+        assert!(is_closed("```mermaid\npie\n```"));
+        assert!(is_closed("~~~\npie\n  ~~~"));
+        assert!(is_closed("```mermaid\n> pie\n> ```"));
+        assert!(!is_closed("```mermaid"));
+        assert!(!is_closed("```mermaid\npie"));
+        assert!(!is_closed("```mermaid\npie\n``"));
+    }
+
     #[test]
     fn fences_are_longer_than_any_in_the_code() {
         let fenced = |text: &str| {
             fenced(&Code {
                 lang: "md".into(),
                 text: text.to_string().into(),
+                closed: true,
             })
         };
         assert_eq!(fenced("a `b`"), "```md\na `b`");

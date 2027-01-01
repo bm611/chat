@@ -14,7 +14,6 @@ use std::{
 use gpui_kit::{
     component::{
         ActiveTheme as _,
-        scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
         text::{
             InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownPlugin,
             markdown_ast::Node,
@@ -27,6 +26,8 @@ use ratex_types::{
     color::Color, display_item::DisplayItem, display_item::DisplayList, math_style::MathStyle,
     path_command::PathCommand,
 };
+
+use crate::widgets;
 
 mod outline;
 mod rewrite;
@@ -226,41 +227,11 @@ impl MarkdownPlugin for Display {
         let size = f32::from(window.text_style().font_size.to_pixels(rem)) * DISPLAY_SCALE;
         // Blocks in one reply are told apart by where they start.
         let start = node.source_range().map_or(0, |range| range.start);
-        let scroll = window
-            .use_keyed_state(("math-scroll", start), cx, |_, _| ScrollHandle::default())
-            .read(cx)
-            .clone();
-        // Clipped rather than scrolling, and moved by a mask: a scrolling
-        // element would take the wheel from the conversation around it.
-        div()
-            .id(("math", start))
+        let formula = div().flex_none().mx_auto().child(draw(formula, size, None));
+        widgets::sideways(("math", start), formula, window, cx)
             .test_support()
             .role(Role::Image)
             .aria_label(node.accessibility_name().to_string())
-            .w_full()
-            .min_w_0()
-            .relative()
-            .py(px(2.))
-            .child(
-                div()
-                    .id("scroll")
-                    .flex()
-                    .w_full()
-                    .overflow_x_hidden()
-                    .track_scroll(&scroll)
-                    // Room for the scrollbar under a formula that needs one.
-                    .pt(px(6.))
-                    .pb(px(14.))
-                    .child(div().flex_none().mx_auto().child(draw(formula, size, None))),
-            )
-            .child(ScrollableMask::new(Axis::Horizontal, &scroll).id("mask"))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    // Always, so it shows that there is more to the side.
-                    .child(Scrollbar::horizontal(&scroll).mode(ScrollbarMode::Always)),
-            )
             .into_any_element()
     }
 }

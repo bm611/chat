@@ -1,5 +1,6 @@
 mod app;
 mod attach;
+mod diagram;
 mod images;
 mod markdown;
 mod math;
