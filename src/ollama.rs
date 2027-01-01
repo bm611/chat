@@ -26,6 +26,12 @@ pub(crate) const SEARCH_TOOL: &str = "web_search";
 /// once, before it has to answer.
 pub(crate) const MAX_SEARCH_ROUNDS: usize = 3;
 pub(crate) const MAX_SEARCHES_AT_ONCE: usize = 3;
+/// Goes with the last results. Models that aren't told go on asking to search.
+pub(crate) const LAST_SEARCH: &str = "\n\nNo more searches are available. Answer now with what you \
+     have found, and say what you could not find.";
+/// How DeepSeek models begin a tool call. Whoever runs the model should turn it
+/// into a proper one, but it can come through as text.
+const WRITTEN_CALL: &str = "<｜DSML｜";
 
 /// The least context Ollama gives a model, in tokens, unless it is asked for
 /// more. What doesn't fit is cut off without a word.
@@ -321,6 +327,8 @@ impl Ollama {
         };
         let mut stats = ReplyStats::default();
         let mut round = 0;
+        let can_search = exa.is_some();
+        let mut retried = false;
         loop {
             // Without the tool, the model is left to answer.
             let exa = exa.filter(|_| round < MAX_SEARCH_ROUNDS);
@@ -346,13 +354,26 @@ impl Ollama {
 
             let mut reply = ChunkMessage::default();
             let mut wanted = true;
+            let mut filter = CallFilter::new(can_search);
             stats += self.stream(request, |chunk| {
-                reply.content.push_str(&chunk.content);
+                let text = filter.take(&chunk.content);
+                reply.content.push_str(&text);
                 reply.thinking.push_str(&chunk.thinking);
                 reply.tool_calls.extend(chunk.tool_calls);
-                wanted = on_event(ChatEvent::Text(chunk.content));
+                wanted = on_event(ChatEvent::Text(text));
                 wanted
             })?;
+            let rest = filter.finish();
+            if wanted && !rest.is_empty() {
+                reply.content.push_str(&rest);
+                wanted = on_event(ChatEvent::Text(rest));
+            }
+            if wanted && filter.found_call && reply.tool_calls.is_empty() {
+                if !retry_written_call(&mut retried, &reply.content, &mut on_event)? {
+                    return Ok(stats);
+                }
+                continue;
+            }
             reply.tool_calls.truncate(MAX_SEARCHES_AT_ONCE);
             let Some(exa) = exa.filter(|_| wanted && !reply.tool_calls.is_empty()) else {
                 if wanted && round > 0 && reply.content.trim().is_empty() {
@@ -377,14 +398,19 @@ impl Ollama {
             let started = Instant::now();
             let results = search_all(exa, queries, &mut on_event);
             stats.total_duration += started.elapsed().as_nanos() as u64;
-            let Some(results) = results else {
+            let Some(mut results) = results else {
                 return Ok(stats);
             };
+            round += 1;
+            if round == MAX_SEARCH_ROUNDS
+                && let Some(last) = results.last_mut()
+            {
+                last.push_str(LAST_SEARCH);
+            }
             for (call, result) in reply.tool_calls.iter().zip(results) {
                 let name = call["function"]["name"].as_str().unwrap_or_default();
                 messages.push(tool_message(name, result));
             }
-            round += 1;
         }
     }
 
@@ -625,6 +651,87 @@ pub(crate) fn search_tool() -> Value {
 pub(crate) fn wanted_search(name: &str, query: Option<&str>) -> Option<String> {
     let query = query.unwrap_or_default().trim();
     (name == SEARCH_TOOL && !query.is_empty()).then(|| query.to_string())
+}
+
+/// Passes on the text of a reply up to a tool call that was written into it.
+#[derive(Default)]
+pub(crate) struct CallFilter {
+    active: bool,
+    text: String,
+    /// How much of `text` has been passed on.
+    passed: usize,
+    pub(crate) found_call: bool,
+}
+
+impl CallFilter {
+    /// An inactive one passes on everything.
+    pub(crate) fn new(active: bool) -> Self {
+        Self {
+            active,
+            ..Self::default()
+        }
+    }
+
+    /// Add a piece of the reply, and give what can be shown by now.
+    pub(crate) fn take(&mut self, piece: &str) -> String {
+        if !self.active {
+            return piece.to_string();
+        }
+        if self.found_call {
+            return String::new();
+        }
+        self.text.push_str(piece);
+        let call = self.text[self.passed..]
+            .match_indices(WRITTEN_CALL)
+            .map(|(ix, _)| self.passed + ix)
+            .find(|ix| begins_call(&self.text[..*ix]));
+        self.found_call = call.is_some();
+        // The end may be the first half of a call, so it waits for the rest.
+        let end = call.unwrap_or_else(|| {
+            let half = WRITTEN_CALL
+                .char_indices()
+                .map(|(ix, _)| &WRITTEN_CALL[..ix])
+                .rfind(|half| self.text[self.passed..].ends_with(half));
+            self.text.len() - half.map_or(0, str::len)
+        });
+        let shown = self.text[self.passed..end].to_string();
+        self.passed = end;
+        shown
+    }
+
+    /// What was still held back when the reply ended.
+    pub(crate) fn finish(&mut self) -> String {
+        if self.found_call {
+            return String::new();
+        }
+        let rest = self.text[self.passed..].to_string();
+        self.passed = self.text.len();
+        rest
+    }
+}
+
+/// Whether a tool call can begin after this text: on a line of its own, and not
+/// in a code block, where the model is only showing what one looks like.
+fn begins_call(before: &str) -> bool {
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    let fences = before
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"));
+    line.trim().is_empty() && fences.count() % 2 == 0
+}
+
+/// Whether to ask again after a model wrote a tool call as text, which is worth
+/// doing once. `false` means the reply is no longer wanted.
+pub(crate) fn retry_written_call(
+    retried: &mut bool,
+    shown: &str,
+    on_event: &mut impl FnMut(ChatEvent) -> bool,
+) -> Result<bool> {
+    if std::mem::replace(retried, true) {
+        bail!("The model kept asking to search the web instead of answering");
+    }
+    // Keep what it said before the call apart from the next try.
+    Ok(shown.trim().is_empty() || on_event(ChatEvent::Text("\n\n".into())))
 }
 
 /// Run the searches a model asked for all at once, and give what to tell it
@@ -1073,6 +1180,56 @@ pub mod tests {
         assert_eq!(searches.len(), MAX_SEARCH_ROUNDS);
         assert!(requests[3].get("tools").is_none());
         assert!(result.unwrap_err().to_string().contains("no answer"));
+        // Only the last results say that there won't be more.
+        let told = |request: &Value| {
+            let last = request["messages"].as_array().unwrap().last().unwrap();
+            last["content"].as_str().unwrap().ends_with(LAST_SEARCH)
+        };
+        assert!(!told(&requests[2]));
+        assert!(told(&requests[3]));
+    }
+
+    #[test]
+    fn asks_again_when_a_call_is_written_as_text() {
+        const WRITTEN: (&str, &str) = (
+            "200 OK",
+            "{\"message\":{\"content\":\"<｜DSML｜ calls>\\n</｜DSML｜ calls>\"},\"done\":true}\n",
+        );
+        let exa = Exa::at("http://127.0.0.1:1", "key");
+        let (requests, _, result) = chat_with(vec![WRITTEN, ANSWER], &exa, &[user("Rust?")]);
+        assert_eq!(result.unwrap().eval_count, 3);
+        assert_eq!(requests[0], requests[1]);
+        let (_, _, result) = chat_with(vec![WRITTEN, WRITTEN], &exa, &[user("Rust?")]);
+        assert!(result.unwrap_err().to_string().contains("kept asking"));
+    }
+
+    #[test]
+    fn hides_calls_written_as_text() {
+        // However the text is cut up, down to single characters.
+        let filtered = |text: &str| {
+            let whole = {
+                let mut filter = CallFilter::new(true);
+                let shown = filter.take(text) + &filter.finish();
+                (shown, filter.found_call)
+            };
+            let mut filter = CallFilter::new(true);
+            let mut shown: String = text.chars().map(|c| filter.take(&c.to_string())).collect();
+            shown += &filter.finish();
+            assert_eq!((shown, filter.found_call), whole);
+            whole
+        };
+        let call = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"web_search\">";
+        assert_eq!(filtered(call), (String::new(), true));
+        let after_text = format!("One more.\n\n{call}");
+        assert_eq!(filtered(&after_text), ("One more.\n\n".into(), true));
+        for kept in [
+            "a < b, and <｜DS",
+            "It starts with `<｜DSML｜`.",
+            "```\n<｜DSML｜ calls>\n```\nThat is one.",
+        ] {
+            assert_eq!(filtered(kept), (kept.into(), false));
+        }
+        assert_eq!(CallFilter::new(false).take(call), call);
     }
 
     fn attached(name: &str, content: AttachmentContent) -> Attachment {

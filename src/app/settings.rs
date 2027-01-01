@@ -3,7 +3,7 @@
 use super::*;
 
 const PAGE_WIDTH: Pixels = px(640.);
-const CARD_RADIUS: Pixels = px(18.);
+const CARD_RADIUS: Pixels = px(12.);
 const CARD_PADDING: Pixels = px(16.);
 const TILE_SIZE: Pixels = px(38.);
 

@@ -11,9 +11,9 @@ use crate::widgets::{card_banner, pill, tint, tint_button};
 
 const PAGE_PADDING: Pixels = px(28.);
 /// Cards are at least this wide, where the window has room for it.
-const CARD_WIDTH: Pixels = px(320.);
+const CARD_WIDTH: Pixels = px(312.);
 const CARD_GAP: Pixels = px(16.);
-const CARD_RADIUS: f32 = 24.;
+const CARD_RADIUS: f32 = 14.;
 
 /// Where the models on the page run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,12 +246,7 @@ impl ChatApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let sidebar = if self.sidebar_open {
-            SIDEBAR_WIDTH
-        } else {
-            px(0.)
-        };
-        let width = window.viewport_size().width - sidebar - PAGE_PADDING * 2.;
+        let width = self.panel_width(window) - PAGE_PADDING * 2.;
         let columns = ((width + CARD_GAP) / (CARD_WIDTH + CARD_GAP)).max(1.) as u16;
         let sections = match self.models_tab {
             ModelsTab::Local => vec![

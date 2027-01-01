@@ -68,6 +68,9 @@ To install it as a Mac app that Spotlight can find, run
 A chat is named after its first message until a reply finishes, when the chat's
 model is asked for a shorter title.
 
+Math in a reply is typeset, whether it is written between `\( \)`, `\[ \]` or
+dollar signs. Selecting a formula copies its LaTeX.
+
 Click **+** below the prompt to attach images, PDFs and text files, code
 included. Only models with vision can see images; any model can read the rest.
 What is sent of a PDF is its text, so pages that were scanned have to be attached
@@ -164,6 +167,7 @@ clicking one opens its chat. Deleting a chat deletes its images.
 
 - `src/app.rs`: the window and its state
 - `src/markdown.rs`: how replies and code blocks are drawn
+- `src/math.rs`, `src/math/`: finding the math in a reply, and typesetting it
 - `src/app/picker.rs`, `src/app/models.rs`: the model picker, and the models in
   detail
 - `src/app/attachments.rs`, `src/attach.rs`: attached files, and reading them
@@ -187,8 +191,14 @@ Run the tests with `cargo test`, and the worker's with
 
 ## Fonts
 
+Text is set in Proxima Vara or Proxima Nova where the computer has one of them.
+They are commercial fonts, so they aren't bundled. Without them, it is set in
+Google Sans Flex.
+
 The app bundles Google Sans Flex and Google Sans Code, cut down to fixed
-weights, and Faculty Glyphic for headings. All are under the SIL Open Font License; see `assets/fonts`.
+weights, and Faculty Glyphic for headings. Math is set in the KaTeX fonts, from
+the `ratex-katex-fonts` crate. All are under the SIL Open Font License; see
+`assets/fonts`.
 
 ## License
 

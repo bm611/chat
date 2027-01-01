@@ -3,7 +3,9 @@
 mod attachments;
 mod library;
 mod models;
+mod new_chat;
 mod picker;
+mod pin;
 mod settings;
 mod sources;
 
@@ -24,8 +26,8 @@ use gpui_kit::{
     assets::IconName as LucideIcon,
     base::SelectableText,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme,
-        TitleBar, WindowExt as _,
+        ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, Sizable as _,
+        StyledExt as _, Theme, TitleBar, WindowExt as _,
         button::{Button, ButtonRounded, ButtonVariant, ButtonVariants as _},
         clipboard::Clipboard,
         h_flex,
@@ -33,7 +35,7 @@ use gpui_kit::{
         kbd::Kbd,
         link::Link,
         menu::{DropdownMenu as _, PopupMenuItem},
-        message_scroller::{MessageScroller, MessageScrollerState},
+        message_scroller::MessageScrollerState,
         popover::Popover,
         progress::{Progress as ProgressBar, ProgressCircle},
         scroll::ScrollableElement as _,
@@ -46,7 +48,12 @@ use gpui_kit::{
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
-use self::{library::LibraryItem, models::ModelsTab, settings::Provider};
+use self::{
+    library::LibraryItem,
+    models::ModelsTab,
+    pin::{Measurements, Pin},
+    settings::Provider,
+};
 use crate::{
     KEY_CONTEXT, NewChat, OpenSettings, SearchChats, StopGenerating, ToggleSidebar,
     attach::{Body, Draft},
@@ -58,15 +65,26 @@ use crate::{
         Attachment, Conversation, Picture, ReplyStats, Role, Search, Store, attachment_path,
         now_millis, sanitize_title,
     },
-    theme::{ACTIVE_ROW, BUBBLE, COMPOSER, DISPLAY_FONT, HOVERED_ROW, IDLE},
+    theme::{
+        ACTIVE_ROW, BUBBLE, COMPOSER, DISPLAY_FONT, FOCUSED, HOVERED_ROW, IDLE, composer_shadow,
+    },
     usage::{Meter, Usage},
     web::{self, Exa},
-    widgets::{CopyButton, Pulse, Waiting, chip, icon_button, main_button, round_button},
+    widgets::{
+        CopyButton, PROMPT_RADIUS, Pulse, Thinking, Waiting, chip, icon_button, main_button,
+        message_button, model_glyph, prompt_glow, send_button, tint,
+    },
 };
 
 const CONTENT_WIDTH: Pixels = px(768.);
-const SIDEBAR_WIDTH: Pixels = px(260.);
+const SIDEBAR_WIDTH: Pixels = px(280.);
 const HEADER_HEIGHT: Pixels = px(44.);
+/// The frame left around the sheet that holds what is beside the sidebar.
+const SHEET_INSET: Pixels = px(8.);
+const SHEET_RADIUS: Pixels = px(13.);
+/// Kept free under what is on the sheet, as clipping doesn't follow its round
+/// corners: nothing scrolled there can paint over them.
+const SHEET_FOOT: Pixels = px(6.);
 const LABEL_SIZE: Pixels = px(12.5);
 /// How far the contents of the sidebar are from the sides of their row.
 const ROW_PADDING: Pixels = px(10.);
@@ -83,6 +101,15 @@ const END_CONTROLS_WIDTH: Pixels = px(if cfg!(target_os = "macos") { 0. } else {
 const START_CONTROLS_WIDTH: Pixels = px(if cfg!(target_os = "linux") { 102. } else { 0. });
 
 const COMPOSER_WIDTH: Pixels = px(768.);
+/// A new chat has no messages to line up with, so its prompt is narrower.
+const NEW_CHAT_WIDTH: Pixels = px(680.);
+/// The size of the text in the prompt.
+const PROMPT_SIZE: Pixels = px(16.);
+const PROMPT_LINE: Pixels = px(20.);
+/// The room for text in the prompt of a new chat, which makes the box about
+/// 136px high. A shorter window has no room to spare for it.
+const NEW_PROMPT_HEIGHT: Pixels = px(88.);
+const ROOMY_WINDOW: Pixels = px(560.);
 /// The prompt has room for one line when it is empty, and grows from there.
 const MIN_PROMPT_ROWS: usize = 1;
 /// The prompt grows with its text up to this many lines, then scrolls.
@@ -274,8 +301,8 @@ pub struct ChatApp {
     system_prompt: Entity<InputState>,
     temperature: f32,
     thinking: Option<bool>,
-    /// Whether files are being dragged over the window.
-    drop_hover: bool,
+    /// The files being dragged over the window, for the overlay and the drop.
+    file_drag: Option<Vec<PathBuf>>,
     /// The files that go with the next message.
     drafts: Vec<Draft>,
     /// Files being read. Dropping it leaves them out.
@@ -283,6 +310,11 @@ pub struct ChatApp {
     /// Which files couldn't be attached, and why.
     attach_error: Option<SharedString>,
     scroller: Entity<MessageScrollerState>,
+    /// The prompt kept at the top of the chat since it was sent.
+    pin: Option<Pin>,
+    measured: Measurements,
+    /// Whether a glide is waiting for a frame.
+    watching_glide: bool,
     /// The searches and sources that are shown in full.
     expanded: HashSet<String>,
     /// Whether `watch_replies` is waiting for a frame.
@@ -314,6 +346,13 @@ pub struct ChatApp {
     /// For the parts that are drawn without a context of the app's own.
     this: WeakEntity<Self>,
     placeholder: &'static str,
+    /// Where the greeting of a new chat was last drawn, which the pixels around
+    /// the prompt keep off.
+    greeting_bounds: Bounds<Pixels>,
+    /// Where the prompt was last drawn, with what is stacked on it.
+    composer_bounds: Bounds<Pixels>,
+    /// Whether the menus of the prompt have more room below it than above.
+    opens_down: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -452,11 +491,14 @@ impl ChatApp {
             system_prompt,
             temperature,
             thinking,
-            drop_hover: false,
+            file_drag: None,
             drafts: Vec::new(),
             attaching: None,
             attach_error: None,
             scroller,
+            pin: None,
+            measured: Measurements::default(),
+            watching_glide: false,
             expanded: HashSet::new(),
             watching_replies: false,
             sidebar_open: true,
@@ -482,6 +524,9 @@ impl ChatApp {
             open_provider: None,
             this: cx.weak_entity(),
             placeholder: "Ask anything",
+            greeting_bounds: Bounds::default(),
+            composer_bounds: Bounds::default(),
+            opens_down: false,
             _subscriptions,
         };
         this.load_models(cx);
@@ -763,6 +808,7 @@ impl ChatApp {
             self.describe_cloud(cx);
             let count = self.current_chat().map_or(0, |c| c.data.messages.len());
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
+            self.unpin();
             self.edit_last = true;
             let latest = self
                 .current_chat()
@@ -906,7 +952,7 @@ impl ChatApp {
             });
         }
         self.sync_rows(id, cx);
-        self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        self.pin_prompt(id, cx);
     }
 
     fn on_reply(&mut self, id: &str, event: ReplyEvent, cx: &mut Context<Self>) {
@@ -1050,7 +1096,7 @@ impl ChatApp {
             });
         }
         self.sync_rows(id, cx);
-        self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        self.pin_prompt(id, cx);
     }
 
     fn finish_picture(
@@ -1074,7 +1120,8 @@ impl ChatApp {
         }
         self.finish_reply(id, result, cx);
         self.refresh_library(cx);
-        if is_current {
+        // A pinned turn stays where it is read from.
+        if is_current && self.pin.is_none() {
             self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         }
         self.resting = Some(cx.spawn(async move |this, cx| {
@@ -1419,12 +1466,71 @@ impl ChatApp {
         self.save(id, cx);
     }
 
-    /// Whether files are being dragged over the window, for the drop overlay.
-    fn set_drop_hover(&mut self, hover: bool, cx: &mut Context<Self>) {
-        if self.drop_hover != hover {
-            self.drop_hover = hover;
+    /// Follow files dragged over the window, attaching them if they're dropped.
+    ///
+    /// These listen to the whole window, as an element only hears of a drag
+    /// leaving or dropping while it's hovered, which it isn't under the
+    /// overlay or a dialog.
+    fn watch_file_drag(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let app = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                // The drag has left the window, or ended.
+                let this = app.clone();
+                window.on_mouse_event(move |event: &FileDropEvent, phase, window, cx| {
+                    let over = matches!(event, FileDropEvent::Exited | FileDropEvent::Ended);
+                    if phase.capture() && over {
+                        this.update(cx, |this, cx| this.end_file_drag(window, cx))
+                            .ok();
+                    }
+                });
+                // The system owns the mouse during a drag, so a free move or a
+                // press means it's over, even if nothing said so.
+                let this = app.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() && event.pressed_button.is_none() {
+                        this.update(cx, |this, cx| this.end_file_drag(window, cx))
+                            .ok();
+                    }
+                });
+                let this = app.clone();
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+                    if phase.capture() {
+                        this.update(cx, |this, cx| this.end_file_drag(window, cx))
+                            .ok();
+                    }
+                });
+                // A drop arrives as the button being let go.
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                    if phase.capture() {
+                        app.update(cx, |this, cx| this.drop_files(window, cx)).ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    fn end_file_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_drag.take().is_some() {
+            // A drag the system forgot would show the overlay again later.
+            cx.stop_active_drag(window);
             cx.notify();
         }
+    }
+
+    fn drop_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(paths) = self.file_drag.take() else {
+            return;
+        };
+        if cx.stop_active_drag(window) {
+            cx.stop_propagation();
+            self.page = Page::Chat;
+            self.attach_files(paths, cx);
+        }
+        cx.notify();
     }
 
     fn set_usage_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -1569,6 +1675,7 @@ impl ChatApp {
             return;
         }
         chat.data.messages.remove(ix);
+        self.unpin();
         self.save(&id, cx);
         self.sync_rows(&id, cx);
     }
@@ -1592,6 +1699,7 @@ impl ChatApp {
         }
         let content = message.content.clone();
         chat.data.messages.truncate(ix);
+        self.unpin();
         self.save(&id, cx);
         self.sync_rows(&id, cx);
         self.input.update(cx, |input, cx| {
@@ -1712,6 +1820,7 @@ impl ChatApp {
         if self.current.as_deref() != Some(id) {
             return;
         }
+        self.hold_pin(cx);
         let count = self.current_chat().map_or(0, |c| c.data.messages.len());
         self.scroller.update(cx, |scroller, cx| {
             let shown = scroller.item_count();
@@ -1900,10 +2009,9 @@ impl ChatApp {
             .w(SIDEBAR_WIDTH)
             .flex_shrink_0()
             .h_full()
-            .bg(cx.theme().sidebar)
             .pt(HEADER_HEIGHT + px(6.))
             .px(px(10.))
-            .pb(px(10.))
+            .pb(SHEET_INSET)
             .text_color(cx.theme().sidebar_foreground)
             .child(
                 v_flex()
@@ -2032,7 +2140,7 @@ impl ChatApp {
             .ghost()
             .flex_shrink_0()
             .size(px(32.))
-            .rounded(ButtonRounded::Size(px(12.)))
+            .rounded(ButtonRounded::Size(px(16.)))
             .tooltip(format!(
                 "Memory {}% · CPU {}",
                 usage.memory_percent(),
@@ -2051,7 +2159,7 @@ impl ChatApp {
             .track_focus(&self.usage_focus)
             .w(USAGE_POPOVER_WIDTH)
             .p(px(12.))
-            .rounded(px(18.))
+            .rounded(px(14.))
             .trigger(trigger)
             .on_open_change(move |open, _, cx| {
                 app.update(cx, |this, cx| this.set_usage_open(*open, cx))
@@ -2199,13 +2307,7 @@ impl ChatApp {
             .group("chat-row")
             .role(gpui_kit::Role::Button)
             .aria_label(title.clone())
-            .map(|this| {
-                if is_active {
-                    this.bg(ACTIVE_ROW.bg(cx)).text_color(cx.theme().foreground)
-                } else {
-                    this.hover(|this| this.bg(HOVERED_ROW.bg(cx)))
-                }
-            })
+            .map(|this| mark_row(this, is_active, cx))
             .when(is_renaming, |this| {
                 this.child(
                     div()
@@ -2360,10 +2462,7 @@ impl ChatApp {
         };
 
         let action_button = |key: &str, icon: LucideIcon| {
-            Button::new(SharedString::from(format!("{key}-{id}")))
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(icon).size(px(14.)).text_color(muted))
+            message_button(SharedString::from(format!("{key}-{id}")), icon, cx)
         };
 
         let body = match message.role {
@@ -2408,7 +2507,8 @@ impl ChatApp {
                                 .max_w(relative(0.8))
                                 .px(px(16.))
                                 .py(px(9.))
-                                .rounded(px(20.))
+                                .rounded(px(16.))
+                                .rounded_br(px(5.))
                                 .border_1()
                                 .border_color(BUBBLE.border(cx))
                                 .bg(BUBBLE.bg(cx))
@@ -2416,7 +2516,7 @@ impl ChatApp {
                         )
                         .child(
                             action_row()
-                                .mr(px(-4.))
+                                .mr(px(-6.))
                                 .child(copy)
                                 .when(can_act, |this| this.child(edit).child(fork).child(delete)),
                         )
@@ -2426,10 +2526,7 @@ impl ChatApp {
                 let model_key = message.model.as_deref().unwrap_or(&chat.data.model);
                 let model_name = display_name(model_key);
                 let stats = message.stats;
-                let metric_label = match stats.and_then(|stats| stats.label()) {
-                    Some(label) => format!("{model_name} · {label}"),
-                    None => model_name,
-                };
+                let timing = stats.and_then(|stats| stats.label());
                 let breakdown: Vec<(String, String)> = stats
                     .map(|stats| {
                         stats
@@ -2457,13 +2554,35 @@ impl ChatApp {
                                 .ok();
                         })
                 };
-                let regenerate_menu = {
+                // Who wrote the reply, and where to have another model try.
+                let can_switch = can_act && is_last && !choices.is_empty();
+                let author = h_flex()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .items_center()
+                    .text_size(LABEL_SIZE)
+                    .text_color(cx.theme().sidebar_foreground)
+                    .child(model_glyph(model_key, 16.))
+                    .child(div().min_w_0().max_w(px(200.)).truncate().child(model_name));
+                let author = if can_switch {
                     let app = app.clone();
-                    let choices = choices.clone();
                     let current = model_key.to_string();
-                    action_button("regenerate-menu", LucideIcon::ChevronDown)
+                    Button::new(SharedString::from(format!("regenerate-menu-{id}")))
+                        .ghost()
+                        .min_w_0()
+                        .h(px(28.))
+                        .px(px(7.))
+                        .rounded(ButtonRounded::Size(px(8.)))
                         .tooltip("Regenerate with another model")
-                        .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                        .child(
+                            author.child(
+                                Icon::new(LucideIcon::ChevronDown)
+                                    .size(px(13.))
+                                    .text_color(muted),
+                            ),
+                        )
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                            let menu = menu.label("Regenerate with");
                             choices.iter().fold(menu, |menu, (key, name)| {
                                 let app = app.clone();
                                 let key = key.clone();
@@ -2480,6 +2599,9 @@ impl ChatApp {
                                 )
                             })
                         })
+                        .into_any_element()
+                } else {
+                    author.px(px(7.)).into_any_element()
                 };
                 let fork = {
                     let app = app.clone();
@@ -2498,49 +2620,55 @@ impl ChatApp {
                             app.update(cx, |this, cx| this.delete_message(ix, cx)).ok();
                         })
                 };
-                let metrics = {
-                    let rows = breakdown;
-                    action_row()
-                        .child(copy)
-                        .when(can_act && is_last, |this| {
-                            this.child(regenerate)
-                                .when(!choices.is_empty(), |this| this.child(regenerate_menu))
+                let timing = timing.map(|timing| {
+                    div()
+                        .id(SharedString::from(format!("stats-{id}")))
+                        .test_support()
+                        .flex_shrink_0()
+                        .text_size(LABEL_SIZE)
+                        .text_color(muted)
+                        .child(timing)
+                        .when(!breakdown.is_empty(), |this| {
+                            this.tooltip(move |window, cx| {
+                                let rows = breakdown.clone();
+                                Tooltip::element(move |_, _| {
+                                    v_flex()
+                                        .min_w(px(190.))
+                                        .gap(px(4.))
+                                        .child(div().font_medium().child("Response timing"))
+                                        .children(rows.iter().map(|(label, value)| {
+                                            h_flex()
+                                                .justify_between()
+                                                .gap(px(18.))
+                                                .text_size(px(12.))
+                                                .child(div().text_color(muted).child(label.clone()))
+                                                .child(value.clone())
+                                        }))
+                                })
+                                .build(window, cx)
+                            })
                         })
-                        .when(can_act, |this| this.child(fork).child(delete))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("stats-{id}")))
-                                .test_support()
-                                .ml(px(4.))
-                                .text_size(LABEL_SIZE)
-                                .text_color(muted)
-                                .child(metric_label)
-                                .when(!rows.is_empty(), |this| {
-                                    this.tooltip(move |window, cx| {
-                                        let rows = rows.clone();
-                                        Tooltip::element(move |_, _| {
-                                            v_flex()
-                                                .min_w(px(190.))
-                                                .gap(px(4.))
-                                                .child(div().font_medium().child("Response timing"))
-                                                .children(rows.iter().map(|(label, value)| {
-                                                    h_flex()
-                                                        .justify_between()
-                                                        .gap(px(18.))
-                                                        .text_size(px(12.))
-                                                        .child(
-                                                            div()
-                                                                .text_color(muted)
-                                                                .child(label.clone()),
-                                                        )
-                                                        .child(value.clone())
-                                                }))
-                                        })
-                                        .build(window, cx)
-                                    })
-                                }),
-                        )
-                };
+                });
+                // What can be done on the left, what is known on the right.
+                let footer = action_row()
+                    .flex_wrap()
+                    // The first icon lines up with the text over it.
+                    .ml(px(-6.))
+                    .child(copy)
+                    .when(can_act && is_last, |this| this.child(regenerate))
+                    .when(can_act, |this| this.child(fork).child(delete))
+                    .child(
+                        h_flex()
+                            .ml_auto()
+                            .max_w_full()
+                            // Under the actions in a narrow window.
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_x(px(4.))
+                            .items_center()
+                            .child(author)
+                            .children(timing),
+                    );
                 v_flex()
                     .px(px(8.))
                     .gap(px(10.))
@@ -2548,7 +2676,12 @@ impl ChatApp {
                         this.child(self.render_searches(&id, ix, &message.searches, cx))
                     })
                     .when(!message.content.is_empty(), |this| {
-                        this.child(markdown::reply(id.clone(), message.content.clone(), cx))
+                        this.child(markdown::reply(
+                            id.clone(),
+                            message.content.clone(),
+                            is_streaming,
+                            cx,
+                        ))
                     })
                     .children(
                         message
@@ -2569,20 +2702,14 @@ impl ChatApp {
                         |this| {
                             let status = sources::searching_label(&chat.searching)
                                 .unwrap_or("Thinking…".into());
-                            this.child(
-                                h_flex()
-                                    .gap(px(8.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(Waiting::new())
-                                    .child(div().min_w_0().truncate().child(status)),
-                            )
+                            this.child(Thinking::new(model_key.to_string(), status))
                         },
                     )
                     .when(!is_streaming, |this| {
                         this.children(self.render_sources(&id, ix, message, cx))
                     })
                     .when(!is_streaming && message.picture.is_none(), |this| {
-                        this.child(h_flex().ml(px(-4.)).items_center().child(metrics))
+                        this.child(footer)
                     })
             }
         };
@@ -2689,98 +2816,6 @@ impl ChatApp {
             )
     }
 
-    fn render_messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let app = cx.entity();
-        MessageScroller::new("messages", self.scroller.clone(), move |ix, window, cx| {
-            let actions = window
-                .use_keyed_state(("message-actions", ix), cx, |_, cx| {
-                    cx.focus_handle().tab_stop(false)
-                })
-                .read(cx)
-                .clone();
-            app.read(cx).render_message(ix, &actions, window, cx)
-        })
-        .with_list_style(StyleRefinement::default().pt(px(28.)).pb(px(16.)))
-        .flex_1()
-        .min_h_0()
-    }
-
-    /// A new chat: a greeting, or what is wrong with Ollama.
-    fn render_new_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_models = self.selected.is_some();
-        let (title, detail): (&str, SharedString) = match (&self.models, self.image_model()) {
-            (Models::Failed(error), Some(_)) if self.model_list.is_empty() => (
-                "What will you create?",
-                format!("Only image models are available. {error}").into(),
-            ),
-            (_, Some(model)) if !self.installed.contains(&model) => (
-                "What will you create?",
-                format!(
-                    "Download {} once ({}), then create on this Mac, even offline.",
-                    model.name,
-                    model.size_label()
-                )
-                .into(),
-            ),
-            (_, Some(_)) => (
-                "What will you create?",
-                "Pick a style, then describe your idea below.".into(),
-            ),
-            (_, None) if has_models => ("What’s on your mind?", "".into()),
-            (Models::Loading, None) => ("Connecting to Ollama…", "".into()),
-            (_, None) if !has_models && !self.model_list.is_empty() => (
-                "Pick a model",
-                "There is no model on this computer to use, but cloud models are in the list below."
-                    .into(),
-            ),
-            (Models::Failed(_), None) => ("Ollama isn’t available", OLLAMA_NEEDED.into()),
-            (Models::Ready, None) => ("No models installed", MODEL_NEEDED.into()),
-        };
-        // Someone here to make images can do without a chat model.
-        let help = match &self.models {
-            Models::Ready if has_models || !self.model_list.is_empty() => None,
-            Models::Failed(_) if self.selected_in_cloud() => None,
-            _ => self.render_ollama_help(["get-ollama", "copy-pull", "retry-models"], cx),
-        };
-        // With an image model or a cloud model picked, the text above has all
-        // that is needed; the error only matters when nothing can answer.
-        let error = match &self.models {
-            Models::Failed(error) if !has_models => Some(error.clone()),
-            _ => None,
-        };
-        // In a window too short for it, this gives way before the prompt does.
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .items_center()
-            .justify_center()
-            .gap(px(8.))
-            .px(px(24.))
-            .text_center()
-            .child(
-                div()
-                    .font_family(DISPLAY_FONT)
-                    .text_size(px(38.))
-                    .line_height(px(46.))
-                    .child(title),
-            )
-            .when(!detail.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_size(px(15.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(detail),
-                )
-            })
-            .children(help)
-            .children(error.map(|error| {
-                div()
-                    .text_size(px(12.5))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(error)
-            }))
-    }
-
     /// The next step towards a first chat model, if there are none: getting
     /// Ollama, or else a model for it. The ids are for the download button, the
     /// copy button and the retry button.
@@ -2854,7 +2889,7 @@ impl ChatApp {
                 .px_3()
                 .py_2()
                 .text_sm()
-                .rounded(px(16.))
+                .rounded(px(12.))
                 .border_1()
                 .border_color(cx.theme().danger)
                 .child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().danger))
@@ -3000,11 +3035,61 @@ impl ChatApp {
         )
     }
 
-    fn render_composer(&self, cx: &mut Context<Self>) -> Div {
+    /// The room above or below the prompt, whichever has more.
+    fn room_beside_composer(&self, window: &Window) -> Pixels {
+        let bounds = self.composer_bounds;
+        match self.opens_down {
+            true => window.viewport_size().height - bounds.bottom(),
+            // The buttons that open menus are in the bottom of the prompt.
+            false => bounds.bottom() - px(48.),
+        }
+    }
+
+    /// Remember where the prompt or the greeting ends up, as the layout of the
+    /// next frame goes by it.
+    fn measured(
+        &self,
+        cx: &Context<Self>,
+        store: impl FnOnce(&mut Self, Bounds<Pixels>) -> bool + 'static,
+    ) -> impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static {
+        let app = cx.weak_entity();
+        move |bounds, window, cx| {
+            let height = window.viewport_size().height;
+            cx.defer(move |cx| {
+                app.update(cx, |this, cx| {
+                    let changed = store(this, bounds);
+                    let bounds = this.composer_bounds;
+                    let opens_down = height - bounds.bottom() > bounds.bottom() - px(48.);
+                    if changed || this.opens_down != opens_down {
+                        this.opens_down = opens_down;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
+        }
+    }
+
+    /// The width of what is on the sheet.
+    fn panel_width(&self, window: &Window) -> Pixels {
+        let left = match self.sidebar_open {
+            true => SIDEBAR_WIDTH,
+            false => SHEET_INSET,
+        };
+        // Less the sheet's border.
+        window.viewport_size().width - left - SHEET_INSET - px(2.)
+    }
+
+    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let is_new = self.current.is_none();
+        let max_width = match is_new {
+            true => NEW_CHAT_WIDTH,
+            false => COMPOSER_WIDTH,
+        };
         let image_model = self.image_model();
         let missing = image_model.filter(|model| !self.installed.contains(model));
         let action = if self.is_replying() {
-            round_button("stop", LucideIcon::Square, "Stop", false, cx)
+            send_button("stop", LucideIcon::Square, "Stop", false, cx)
                 .tooltip_with_action("Stop", &StopGenerating, Some(KEY_CONTEXT))
                 .on_click(cx.listener(|this, _, _, cx| this.stop_reply(cx)))
         } else if let Some(model) = missing {
@@ -3021,10 +3106,16 @@ impl ChatApp {
         } else {
             let can_send = self.can_send(cx);
             let (icon, label) = match image_model {
-                Some(_) => (LucideIcon::Sparkle, "Generate"),
+                Some(_) => (LucideIcon::Paintbrush, "Generate"),
                 None => (LucideIcon::ArrowUp, "Send"),
             };
-            round_button("send", icon, label, can_send, cx)
+            let muted = cx.theme().muted_foreground;
+            send_button("send", icon, label, can_send, cx)
+                // With nothing to send, only the arrow is there.
+                .when(!can_send, |this| {
+                    this.ghost()
+                        .icon(Icon::new(icon).size(px(18.)).text_color(muted))
+                })
                 .tooltip(label)
                 .disabled(!can_send)
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
@@ -3083,72 +3174,121 @@ impl ChatApp {
                     .child(format!("{shown} of {label}"))
                     .into_any_element()
             });
-        let controls = h_flex()
+        let attach = self.render_attach_button(cx);
+        // The buttons at the left of the row under the text.
+        let tools = h_flex()
             .flex_shrink_0()
-            // The options get a line of their own where there is no room.
-            .flex_wrap()
-            .items_end()
-            .gap(px(8.))
-            .child(
-                h_flex()
-                    .flex_grow(1.)
-                    .max_w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    // Centred on the taller button beside them.
-                    .pb(px(3.))
-                    .children(self.render_attach_button(cx))
-                    .when(image_model.is_none(), |this| {
-                        this.child(self.render_prompt_settings(cx))
-                            .children(context)
-                    })
-                    .children(options),
+            .gap(px(4.))
+            .items_center()
+            .children(attach)
+            .when(image_model.is_none(), |this| {
+                this.child(self.render_prompt_settings(cx))
+                    .children(context)
+            });
+        let actions = h_flex()
+            .flex_shrink_0()
+            .gap(px(6.))
+            .items_center()
+            .child(self.render_picker(cx))
+            .child(action);
+        let prompt = Textarea::new(&self.input)
+            .appearance(false)
+            .text_size(PROMPT_SIZE)
+            .line_height(PROMPT_LINE);
+        // By the window alone: going by what was measured would feed back.
+        let roomy = is_new && window.viewport_size().height >= ROOMY_WINDOW;
+        // The blank space under the text is part of the field too.
+        let field = div()
+            .id("prompt-field")
+            .test_support()
+            .pt(px(7.))
+            .px(px(6.))
+            .when(roomy, |this| this.min_h(NEW_PROMPT_HEIGHT))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.input.update(cx, |input, cx| input.focus(window, cx));
+                    // Or what is around would take the focus back.
+                    window.prevent_default();
+                }),
             )
+            .child(prompt);
+
+        let focused = self.input.focus_handle(cx).is_focused(window);
+        let border = match focused {
+            true => FOCUSED.border(cx),
+            false => COMPOSER.border(cx),
+        };
+        let glow = prompt_glow(
+            self.selected
+                .as_deref()
+                .map(|model| rgb(tint(model)).into()),
+            cx.theme().primary,
+            border.into(),
+            COMPOSER.bg(cx).into(),
+            focused,
+            cx.theme().is_dark(),
+        );
+
+        let composer = v_flex()
+            .id("composer")
+            .test_support()
+            .relative()
+            .gap(px(3.))
+            .rounded(PROMPT_RADIUS)
+            .shadow(composer_shadow(cx))
+            // The border and the background, under everything else.
+            .child(glow)
+            .children(
+                self.render_drafts(cx)
+                    .map(|drafts| div().pt(px(12.)).px(px(12.)).child(drafts)),
+            )
+            .child(field)
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .ml_auto()
-                    .h(px(38.))
-                    .gap(px(10.))
-                    .items_center()
-                    .child(self.render_picker(cx))
-                    .child(action),
+                    // The options get a line of their own where there is no
+                    // room.
+                    .flex_wrap()
+                    .items_end()
+                    .gap(px(8.))
+                    .pl(px(8.))
+                    .pr(px(10.))
+                    .pb(px(10.))
+                    .child(
+                        h_flex()
+                            .flex_grow(1.)
+                            .max_w_full()
+                            .min_h(px(36.))
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(tools)
+                            .children(options),
+                    )
+                    .child(actions.ml_auto()),
             );
 
         v_flex()
             .flex_shrink_0()
+            .w_full()
             .items_center()
             .px(px(20.))
-            .pb(px(18.))
-            .pt(px(8.))
+            .when(!is_new, |this| this.pb(px(10.)).pt(px(8.)))
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(COMPOSER_WIDTH)
+                    .max_w(max_width)
                     .gap(px(8.))
+                    .on_prepaint(self.measured(cx, |this, bounds| {
+                        let changed = this.composer_bounds != bounds;
+                        this.composer_bounds = bounds;
+                        changed
+                    }))
                     .children(self.render_error(cx))
                     .children(self.render_download(cx))
-                    .child(
-                        v_flex()
-                            .id("composer")
-                            .test_support()
-                            .gap(px(4.))
-                            .px(px(12.))
-                            .pt(px(10.))
-                            .pb(px(8.))
-                            .rounded(px(26.))
-                            .border_1()
-                            .border_color(COMPOSER.border(cx))
-                            .bg(COMPOSER.bg(cx))
-                            .children(self.render_drafts(cx))
-                            .child(
-                                Textarea::new(&self.input)
-                                    .appearance(false)
-                                    .text_size(px(16.)),
-                            )
-                            .child(controls),
-                    ),
+                    .child(composer),
             )
     }
 
@@ -3158,13 +3298,16 @@ impl ChatApp {
             .with_size(px(26.))
             .tooltip("Prompt settings: temperature, thinking and system prompt");
         Popover::new("prompt-settings-popover")
-            .anchor(Anchor::BottomLeft)
+            .anchor(match self.opens_down {
+                true => Anchor::TopLeft,
+                false => Anchor::BottomLeft,
+            })
             .arrow(true)
             .open(self.options_open)
             .track_focus(&self.options_focus)
             .w(px(300.))
             .p(px(14.))
-            .rounded(px(18.))
+            .rounded(px(14.))
             .trigger(trigger)
             .on_open_change(move |open, _, cx| {
                 app.update(cx, |this, cx| this.set_options_open(*open, cx))
@@ -3396,10 +3539,33 @@ fn row(
         .flex_shrink_0()
         .w_full()
         .h(px(32.))
+        .relative()
         .px(ROW_PADDING)
-        .rounded(px(12.))
+        .rounded(px(8.))
         .text_size(px(13.5))
         .cursor_pointer()
+}
+
+/// Fill the row that is open, with an ember bar at its left like a cursor, and
+/// the others under the pointer.
+fn mark_row<E>(element: E, is_open: bool, cx: &App) -> E
+where
+    E: StatefulInteractiveElement + ParentElement + Styled,
+{
+    let fill = cx.theme().sidebar_accent;
+    if !is_open {
+        return element.hover(move |this| this.bg(fill.opacity(0.55)));
+    }
+    element.bg(fill).text_color(cx.theme().foreground).child(
+        div()
+            .absolute()
+            .left_0()
+            .top(px(8.))
+            .w(px(3.))
+            .h(px(16.))
+            .rounded(px(1.5))
+            .bg(cx.theme().primary),
+    )
 }
 
 /// A sidebar row that leads somewhere other than a chat.
@@ -3410,19 +3576,11 @@ fn nav_row(
     is_open: bool,
     cx: &App,
 ) -> impl StatefulInteractiveElement + ParentElement + Styled + IntoElement + use<> {
-    let hovered = HOVERED_ROW.bg(cx);
     row(id)
         .role(gpui_kit::Role::Button)
         .aria_label(label)
         .gap(px(9.))
-        .font_medium()
-        .map(|this| {
-            if is_open {
-                this.bg(ACTIVE_ROW.bg(cx)).text_color(cx.theme().foreground)
-            } else {
-                this.hover(move |this| this.bg(hovered))
-            }
-        })
+        .map(|this| mark_row(this, is_open, cx))
         .child(Icon::new(icon).size(px(16.)))
         .child(label)
 }
@@ -3557,9 +3715,58 @@ impl DateGroup {
     }
 }
 
+impl ChatApp {
+    /// What is beside the sidebar, on a sheet raised from the window's frame.
+    /// With the sidebar hidden the sheet starts under the header, so that the
+    /// window's buttons don't sit on its corner.
+    fn render_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (top, left) = match self.sidebar_open {
+            true => (SHEET_INSET, px(0.)),
+            false => (HEADER_HEIGHT - px(1.), SHEET_INSET),
+        };
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pt(top)
+            .pl(left)
+            .pr(SHEET_INSET)
+            .pb(SHEET_INSET)
+            .child(
+                v_flex()
+                    .id("sheet")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(SHEET_RADIUS)
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.8))
+                    .bg(cx.theme().background)
+                    // What is on it starts at the same height either way.
+                    .pt(HEADER_HEIGHT - top - px(1.))
+                    .pb(SHEET_FOOT)
+                    .map(|this| {
+                        if self.page == Page::Settings {
+                            this.child(self.render_settings(cx))
+                        } else if self.page == Page::Library {
+                            this.child(self.render_library(window, cx))
+                        } else if self.page == Page::Models {
+                            this.child(self.render_models(window, cx))
+                        } else if self.current.is_some() {
+                            this.child(self.render_messages(cx))
+                                .child(self.render_composer(window, cx))
+                        } else {
+                            this.child(self.render_new_chat(window, cx))
+                        }
+                    }),
+            )
+    }
+}
+
 impl Render for ChatApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.watch_replies(window, cx);
+        self.run_glide(window, cx);
         let placeholder = match self.image_model() {
             Some(model)
                 if model.supports_editing && !self.drafts.is_empty()
@@ -3581,26 +3788,21 @@ impl Render for ChatApp {
             .relative()
             .size_full()
             .items_stretch()
-            .bg(cx.theme().background)
+            .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)
             .text_size(px(14.))
             .line_height(px(23.))
             .key_context(KEY_CONTEXT)
             .on_drag_move::<ExternalPaths>(cx.listener(
-                |this, _: &DragMoveEvent<ExternalPaths>, _, cx| this.set_drop_hover(true, cx),
+                |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    let paths = event.drag(cx).paths();
+                    if this.file_drag.is_none() && !paths.is_empty() {
+                        this.file_drag = Some(paths.to_vec());
+                        cx.notify();
+                    }
+                },
             ))
-            .on_file_drop_exit(
-                cx.listener(|this, _: &FileDropEvent, _, cx| this.set_drop_hover(false, cx)),
-            )
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.set_drop_hover(false, cx);
-                let paths: Vec<PathBuf> = paths.0.iter().cloned().collect();
-                if !paths.is_empty() {
-                    this.page = Page::Chat;
-                    this.attach_files(paths, cx);
-                }
-                cx.notify();
-            }))
+            .child(self.watch_file_drag(cx))
             .on_action(
                 cx.listener(|this, _: &NewChat, window, cx| this.open_chat(None, window, cx)),
             )
@@ -3618,33 +3820,13 @@ impl Render for ChatApp {
             .when(self.sidebar_open, |this| {
                 this.child(self.render_sidebar(window, cx))
             })
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .pt(HEADER_HEIGHT)
-                    .map(|this| {
-                        if self.page == Page::Settings {
-                            this.child(self.render_settings(cx))
-                        } else if self.page == Page::Library {
-                            this.child(self.render_library(window, cx))
-                        } else if self.page == Page::Models {
-                            this.child(self.render_models(window, cx))
-                        } else if self.current.is_some() {
-                            this.child(self.render_messages(cx))
-                                .child(self.render_composer(cx))
-                        } else {
-                            this.child(self.render_new_chat(cx))
-                                .child(self.render_composer(cx))
-                        }
-                    }),
-            )
+            .child(self.render_sheet(window, cx))
             .child(self.render_header(window, cx))
-            .when(self.drop_hover, |this| {
+            .when(self.file_drag.is_some() && cx.has_active_drag(), |this| {
                 this.child(
                     div()
                         .id("drop-overlay")
+                        .test_support()
                         .absolute()
                         .top_0()
                         .left_0()
@@ -3693,10 +3875,12 @@ mod tests {
     };
 
     use gpui_kit::{
-        AppContext as _, Entity, KeyBinding, TestAppContext, WindowAppearance, WindowHandle,
+        AppContext as _, ElementId, Entity, ExternalPaths, FileDropEvent, KeyBinding, MouseButton,
+        MouseDownEvent, MouseMoveEvent, Pixels, PlatformInput, ScrollDelta, SharedString,
+        TestAppContext, WindowAppearance, WindowHandle,
         base::Root,
         component::{ActiveTheme as _, WindowExt as _},
-        px, size,
+        point, px, size,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
 
@@ -3799,7 +3983,7 @@ mod tests {
         .unwrap();
     }
 
-    fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+    fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click(id, cx);
@@ -3814,6 +3998,124 @@ mod tests {
             window.try_find(id).is_some()
         })
         .unwrap()
+    }
+
+    fn send(cx: &mut TestAppContext, window: WindowHandle<Root>, input: PlatformInput) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_event(input, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn file_drop(cx: &mut TestAppContext, window: WindowHandle<Root>, event: FileDropEvent) {
+        send(cx, window, PlatformInput::FileDrop(event));
+    }
+
+    /// Drag `paths` from another application to the middle of the window.
+    fn drag_in(cx: &mut TestAppContext, window: WindowHandle<Root>, paths: &[&std::path::Path]) {
+        let position = point(px(500.), px(350.));
+        let paths = ExternalPaths(paths.iter().map(|path| path.to_path_buf()).collect());
+        file_drop(cx, window, FileDropEvent::Entered { position, paths });
+        file_drop(cx, window, FileDropEvent::Pending { position });
+    }
+
+    fn mouse_move(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        pressed_button: Option<MouseButton>,
+    ) {
+        let event = MouseMoveEvent {
+            position: point(px(400.), px(300.)),
+            pressed_button,
+            modifiers: Default::default(),
+        };
+        send(cx, window, PlatformInput::MouseMove(event));
+    }
+
+    #[gpui_kit::test]
+    async fn the_drop_overlay_goes_away(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("notes.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        let overlay = |cx: &mut TestAppContext| shows(cx, window, "drop-overlay");
+
+        // The drag leaves the window or is cancelled, and another one works.
+        for _ in 0..2 {
+            drag_in(cx, window, &[&path]);
+            assert!(overlay(cx));
+            file_drop(cx, window, FileDropEvent::Exited);
+            assert!(!overlay(cx));
+        }
+
+        // The drag ends, or the system says nothing and the mouse is just
+        // moved or pressed. A later selection drag mustn't bring it back.
+        for lost in 0..3 {
+            drag_in(cx, window, &[&path]);
+            assert!(overlay(cx));
+            match lost {
+                0 => file_drop(cx, window, FileDropEvent::Ended),
+                1 => mouse_move(cx, window, None),
+                _ => send(
+                    cx,
+                    window,
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position: point(px(400.), px(300.)),
+                        ..Default::default()
+                    }),
+                ),
+            }
+            assert!(!overlay(cx), "{lost}");
+            mouse_move(cx, window, Some(MouseButton::Left));
+            assert!(!overlay(cx), "{lost}");
+        }
+
+        // A drag of no files.
+        drag_in(cx, window, &[]);
+        assert!(!overlay(cx));
+        cx.read(|cx| assert!(app.read(cx).drafts.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    async fn dropped_files_are_attached_once(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("notes.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        let drop = |cx: &mut TestAppContext| {
+            drag_in(cx, window, &[&path]);
+            let position = point(px(500.), px(350.));
+            file_drop(cx, window, FileDropEvent::Submit { position });
+            // macOS says the drag has left once the drop is done.
+            file_drop(cx, window, FileDropEvent::Exited);
+        };
+        let attached = |app: &ChatApp, _: &gpui_kit::App| app.attaching.is_none();
+
+        // From another page, the files go to the chat.
+        cx.update(|cx| app.update(cx, |app, _| app.page = super::Page::Settings));
+        drop(cx);
+        assert!(!shows(cx, window, "drop-overlay"));
+        wait(cx, window, &app, attached).await;
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(app.page == super::Page::Chat);
+            assert_eq!(app.drafts.len(), 1);
+        });
+
+        // A dialog over the app doesn't stop a drop.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.open_dialog(cx, |dialog, _, _| dialog.title("Busy"));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        drop(cx);
+        assert!(!shows(cx, window, "drop-overlay"));
+        wait(cx, window, &app, attached).await;
+        cx.read(|cx| assert_eq!(app.read(cx).drafts.len(), 2));
     }
 
     fn names(app: &ChatApp) -> Vec<&str> {
@@ -3949,7 +4251,17 @@ mod tests {
         })
         .unwrap();
         wait(cx, window, &app, |app, _| app.selected.is_some()).await;
-        check(cx, &["composer"]);
+        check(
+            cx,
+            &[
+                "composer",
+                "prompt-field",
+                "attach",
+                "prompt-settings",
+                "model-picker",
+                "send",
+            ],
+        );
 
         // A long prompt still leaves the whole composer on screen.
         cx.update_window(window.into(), |_, window, cx| {
@@ -4121,7 +4433,7 @@ mod tests {
             });
             window.render_frame(cx);
             // Over the panel, just past the sidebar.
-            assert_eq!(window.find("header-title").bounds().left(), px(276.));
+            assert_eq!(window.find("header-title").bounds().left(), px(296.));
 
             window.click("toggle-sidebar", cx);
             window.render_frame(cx);
@@ -4172,7 +4484,7 @@ mod tests {
             let usage = window.find("usage").bounds();
             let settings = window.find("open-settings").bounds();
             assert_eq!(usage.center().y, settings.center().y);
-            assert!(usage.left() >= settings.right() && usage.right() <= px(250.));
+            assert!(usage.left() >= settings.right() && usage.right() <= px(270.));
         })
         .unwrap();
     }
@@ -4211,6 +4523,64 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("running-big:latest").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn actions_and_details_of_a_reply_keep_apart(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS, REPLY, TITLE, REPLY]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        type_and_send(cx, window, "Hi there");
+        wait(cx, window, &app, settled).await;
+        let chat = cx.read(|cx| app.read(cx).chats[0].data.id.clone());
+        let id =
+            |name: &str, ix: usize| gpui_kit::SharedString::from(format!("{name}-{chat}-{ix}"));
+
+        // A long name, and all there is to say about the reply.
+        app.update(cx, |app, cx| {
+            let reply = &mut app.chats[0].data.messages[1];
+            reply.model = Some("a-model-with-a-long-name:30b-instruct".into());
+            reply.stats = Some(crate::store::ReplyStats {
+                total_duration: 83_000_000_000,
+                eval_count: 1000,
+                eval_duration: 1_000_000_000,
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        for width in [1000., 640.] {
+            cx.simulate_window_resize(window.into(), size(px(width), px(600.)));
+            settle(cx, window);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let row = window.find(id("actions", 1)).bounds();
+                let delete = window.find(id("delete-message", 1)).bounds();
+                let menu = window.find(id("regenerate-menu", 1)).bounds();
+                let stats = window.find(id("stats", 1)).bounds();
+                // Beside the actions, or under them where there is no room.
+                let apart = menu.left() >= delete.right() || menu.top() >= delete.bottom();
+                assert!(apart, "{menu:?} {delete:?}");
+                assert_eq!(menu.top() < delete.bottom(), width == 1000.);
+                for part in [menu, stats] {
+                    assert!(part.left() >= row.left(), "{part:?} {row:?}");
+                    assert!(part.right() <= row.right(), "{part:?} {row:?}");
+                    assert!(part.bottom() <= row.bottom(), "{part:?} {row:?}");
+                }
+                assert!(row.right() <= px(width), "{row:?}");
+            })
+            .unwrap();
+        }
+
+        // Only the latest reply can be written again.
+        type_and_send(cx, window, "And now?");
+        wait(cx, window, &app, settled).await;
+        settle(cx, window);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(id("regenerate-menu", 1)).is_none());
+            assert!(window.try_find(id("regenerate-menu", 3)).is_some());
         })
         .unwrap();
     }
@@ -4461,6 +4831,304 @@ mod tests {
                 result = stream.write_all(chunk);
             }
             hung_up.send(()).ok();
+        });
+    }
+
+    /// Draw until what one frame measures has reached the next ones.
+    fn frames(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+        for _ in 0..3 {
+            // Markdown is parsed off the main thread.
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.simulate_next_frame(cx);
+            })
+            .unwrap();
+        }
+    }
+
+    /// The app with an open chat of two long turns, showing its end.
+    async fn long_chat(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+    ) -> (WindowHandle<Root>, Entity<ChatApp>) {
+        let (window, app) = open(cx, dir, vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let mut chat = Chat::new(Conversation::new("Hi", "a:latest".into()));
+                for _ in 0..2 {
+                    chat.data.push(Role::User, "Tell me more".into());
+                    chat.data.push(Role::Assistant, lines(20));
+                }
+                let id = chat.data.id.clone();
+                app.chats.insert(0, chat);
+                app.open_chat(Some(id), window, cx);
+            })
+        })
+        .unwrap();
+        frames(cx, window);
+        (window, app)
+    }
+
+    fn lines(count: usize) -> String {
+        "A line of the reply.\n\n".repeat(count)
+    }
+
+    /// Send a prompt, and stand in for the model so the test writes the reply.
+    fn ask(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        app: &Entity<ChatApp>,
+        text: &str,
+    ) -> String {
+        let id = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                app.update(cx, |app, cx| {
+                    app.input
+                        .update(cx, |input, cx| input.set_value(text, window, cx));
+                    app.send(window, cx);
+                    let chat = &mut app.chats[0];
+                    chat.reply = Some(Reply {
+                        _task: Task::ready(()),
+                        events: None,
+                    });
+                    chat.data.id.clone()
+                })
+            })
+            .unwrap();
+        frames(cx, window);
+        id
+    }
+
+    fn write_reply(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        app: &Entity<ChatApp>,
+        id: &str,
+        text: &str,
+    ) {
+        cx.update(|cx| app.update(cx, |app, cx| app.append_reply(id, text, cx)));
+        frames(cx, window);
+    }
+
+    /// Where message `ix` starts and ends, from the top of the list, and how
+    /// high the list is.
+    fn placed(
+        cx: &mut TestAppContext,
+        window: WindowHandle<Root>,
+        app: &Entity<ChatApp>,
+        ix: usize,
+    ) -> (Pixels, Pixels, Pixels) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let chat = &app.read(cx).current_chat().unwrap().data.id;
+            let id = SharedString::from(format!("message-{chat}-{ix}"));
+            let list = window.find("transcript").bounds();
+            let message = window.find(id).bounds();
+            (
+                message.top() - list.top(),
+                message.bottom() - list.top(),
+                list.size.height,
+            )
+        })
+        .unwrap()
+    }
+
+    fn offers_jump(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let id = ElementId::from((ElementId::from("messages"), "jump-to-latest"));
+            window.try_find(id).is_some()
+        })
+        .unwrap()
+    }
+
+    fn scroll(cx: &mut TestAppContext, window: WindowHandle<Root>, by: f32) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let delta = ScrollDelta::Pixels(point(px(0.), px(by)));
+            window.scroll("transcript", delta, cx);
+        })
+        .unwrap();
+        frames(cx, window);
+    }
+
+    #[gpui_kit::test]
+    async fn keeps_the_prompt_at_the_top(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = long_chat(cx, temp.path()).await;
+        cx.update(|cx| cx.set_reduce_motion(true));
+
+        let id = ask(cx, window, &app, "And then?");
+        assert_eq!(placed(cx, window, &app, 4).0, px(16.));
+        // The room under it is blank, which is nothing to jump to.
+        assert!(!offers_jump(cx, window));
+
+        write_reply(cx, window, &app, &id, &lines(3));
+        assert_eq!(placed(cx, window, &app, 4).0, px(16.));
+        assert!(!offers_jump(cx, window));
+        // Nor is there anything unseen just above it.
+        scroll(cx, window, 40.);
+        assert!(!offers_jump(cx, window));
+        scroll(cx, window, -40.);
+        assert_eq!(placed(cx, window, &app, 4).0, px(16.));
+
+        write_reply(cx, window, &app, &id, &lines(40));
+        let (top, bottom, height) = placed(cx, window, &app, 4);
+        assert_eq!(top, px(16.));
+        assert!(bottom < height);
+        assert!(placed(cx, window, &app, 5).1 > height - px(1.));
+        assert!(offers_jump(cx, window));
+
+        cx.update(|cx| app.update(cx, |app, cx| app.finish_reply(&id, Ok(None), cx)));
+        frames(cx, window);
+        assert_eq!(placed(cx, window, &app, 4).0, px(16.));
+    }
+
+    #[gpui_kit::test]
+    async fn a_nudge_down_does_not_carry_the_prompt_away(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = long_chat(cx, temp.path()).await;
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let id = ask(cx, window, &app, "And then?");
+
+        // All there is to scroll is the little that is spare under the room.
+        scroll(cx, window, -60.);
+        write_reply(cx, window, &app, &id, &lines(2));
+        write_reply(cx, window, &app, &id, &lines(40));
+        assert_eq!(placed(cx, window, &app, 4).0, px(16.));
+        assert!(offers_jump(cx, window));
+    }
+
+    #[gpui_kit::test]
+    async fn keeps_room_through_a_resize_and_an_empty_end(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = long_chat(cx, temp.path()).await;
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let id = ask(cx, window, &app, "And then?");
+
+        for (width, height) in [(1000., 900.), (700., 900.), (1000., 500.)] {
+            cx.simulate_window_resize(window.into(), size(px(width), px(height)));
+            frames(cx, window);
+            assert_eq!(placed(cx, window, &app, 4).0, px(16.));
+            assert!(!offers_jump(cx, window));
+        }
+
+        // A reply that never comes leaves the prompt where it is.
+        cx.update(|cx| {
+            let failed = Err(anyhow::anyhow!("gone"));
+            app.update(cx, |app, cx| app.finish_reply(&id, failed, cx))
+        });
+        frames(cx, window);
+        assert_eq!(placed(cx, window, &app, 4).0, px(16.));
+    }
+
+    #[gpui_kit::test]
+    async fn leaves_a_scroll_alone_until_asked_to_follow(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = long_chat(cx, temp.path()).await;
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let id = ask(cx, window, &app, "And then?");
+        write_reply(cx, window, &app, &id, &lines(40));
+
+        scroll(cx, window, 100.);
+        assert_eq!(placed(cx, window, &app, 4).0, px(116.));
+        write_reply(cx, window, &app, &id, &lines(5));
+        assert_eq!(placed(cx, window, &app, 4).0, px(116.));
+
+        click(
+            cx,
+            window,
+            ElementId::from((ElementId::from("messages"), "jump-to-latest")),
+        );
+        frames(cx, window);
+        let (_, end, height) = placed(cx, window, &app, 5);
+        assert!(end <= height && end > height - px(40.));
+        write_reply(cx, window, &app, &id, &lines(10));
+        let (_, end, height) = placed(cx, window, &app, 5);
+        assert!(end <= height && end > height - px(40.));
+    }
+
+    #[gpui_kit::test]
+    async fn reopens_a_chat_at_its_end(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = long_chat(cx, temp.path()).await;
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let id = ask(cx, window, &app, "And then?");
+        write_reply(cx, window, &app, &id, "Short.");
+        cx.update_window(window.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.finish_reply(&id, Ok(None), cx);
+                app.open_chat(None, window, cx);
+                app.open_chat(Some(id.clone()), window, cx);
+            })
+        })
+        .unwrap();
+        frames(cx, window);
+        // The reply ends at the foot of the list, with no room kept under it.
+        let (_, end, height) = placed(cx, window, &app, 5);
+        assert!(end <= height && end > height - px(40.));
+    }
+
+    #[gpui_kit::test]
+    async fn shows_the_end_of_a_tall_prompt(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = long_chat(cx, temp.path()).await;
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let id = ask(cx, window, &app, &"A long paste.\n".repeat(80));
+
+        let (top, bottom, height) = placed(cx, window, &app, 4);
+        assert!(top < px(0.));
+        assert!(bottom <= height * 0.5 && bottom > height * 0.5 - px(40.));
+        let reply = placed(cx, window, &app, 5).0;
+        assert!(reply > bottom && reply < height);
+
+        write_reply(cx, window, &app, &id, &lines(40));
+        assert_eq!(placed(cx, window, &app, 4).1, bottom);
+    }
+
+    #[gpui_kit::test]
+    async fn pins_the_first_prompt_of_a_chat(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        let id = ask(cx, window, &app, "Hi");
+        assert_eq!(placed(cx, window, &app, 0).0, px(28.));
+        write_reply(cx, window, &app, &id, &lines(40));
+        assert_eq!(placed(cx, window, &app, 0).0, px(28.));
+    }
+
+    #[gpui_kit::test]
+    async fn glides_the_prompt_up_until_scrolled(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = long_chat(cx, temp.path()).await;
+
+        ask(cx, window, &app, "And then?");
+        let start = placed(cx, window, &app, 4).0;
+        assert!(start > px(300.), "{start:?}");
+        std::thread::sleep(Duration::from_millis(100));
+        frames(cx, window);
+        let midway = placed(cx, window, &app, 4).0;
+        assert!(midway > px(16.) && midway < start, "{midway:?}");
+        std::thread::sleep(Duration::from_millis(250));
+        frames(cx, window);
+        assert_eq!(placed(cx, window, &app, 4).0, px(16.));
+
+        cx.update(|cx| {
+            let id = app.read(cx).chats[0].data.id.clone();
+            app.update(cx, |app, cx| app.finish_reply(&id, Ok(None), cx))
+        });
+        ask(cx, window, &app, "Once more");
+        scroll(cx, window, 50.);
+        let held = cx.read(|cx| app.read(cx).scroller.read(cx).logical_scroll_top());
+        std::thread::sleep(Duration::from_millis(350));
+        frames(cx, window);
+        cx.read(|cx| {
+            let now = app.read(cx).scroller.read(cx).logical_scroll_top();
+            assert_eq!(now.item_ix, held.item_ix);
+            assert_eq!(now.offset_in_item, held.offset_in_item);
         });
     }
 
@@ -4733,7 +5401,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn prompt_stays_put_when_the_chat_starts(cx: &mut TestAppContext) {
+    async fn prompt_moves_to_the_bottom_when_the_chat_starts(cx: &mut TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (window, app) = open(cx, temp.path(), vec![MODELS, REPLY, TITLE]);
         wait(cx, window, &app, |app, _| app.selected.is_some()).await;
@@ -4746,14 +5414,23 @@ mod tests {
             .unwrap()
         };
         let new = composer(cx);
-        assert!(new.bottom() > px(670.), "{new:?}");
-        assert!(new.size.height < px(130.), "{new:?}");
-        // Centred on the panel.
-        assert_eq!(new.center().x, px((260. + 1000.) / 2.));
+        // Near the middle, with the greeting above.
+        assert!(
+            new.center().y > px(250.) && new.center().y < px(420.),
+            "{new:?}"
+        );
+        // Tall, as there is room for it.
+        assert!((new.size.height - px(136.)).abs() <= px(1.), "{new:?}");
+        // Centred on the sheet, which stops short of the window's edge.
+        assert_eq!(new.center().x, px((280. + 992.) / 2.));
 
         type_and_send(cx, window, "Hi");
         wait(cx, window, &app, |app, _| app.chats[0].data.titled).await;
-        assert_eq!(composer(cx), new);
+        let open = composer(cx);
+        assert!(open.bottom() > px(670.), "{open:?}");
+        // Lower, to leave the room for reading.
+        assert!((open.size.height - px(92.)).abs() <= px(1.), "{open:?}");
+        assert_eq!(open.center().x, new.center().x);
     }
 
     #[gpui_kit::test]
@@ -4766,11 +5443,13 @@ mod tests {
             window.render_frame(cx);
             let one = window.find("composer").bounds();
             let send = window.find("send").bounds();
-            // Below the text, in the corner.
-            assert!(send.top() > one.center().y - px(10.), "{send:?} {one:?}");
+            let field = window.find("prompt-field").bounds();
+            // Under the text, in the bottom right corner.
+            assert!(send.top() >= field.bottom(), "{send:?} {field:?}");
             assert!(one.right() - send.right() < px(16.), "{send:?} {one:?}");
+            assert!(one.bottom() - send.bottom() < px(16.), "{send:?} {one:?}");
 
-            for _ in 0..4 {
+            for _ in 0..6 {
                 window.input("line", cx);
                 window.press("shift-enter", cx);
             }
@@ -4780,6 +5459,80 @@ mod tests {
             let send = window.find("send").bounds();
             assert!(tall.size.height > one.size.height + px(40.), "{tall:?}");
             assert!(tall.bottom() - send.bottom() < px(16.), "{send:?} {tall:?}");
+            assert_eq!(app.read(cx).input.read(cx).value(), "line\n".repeat(6));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn long_text_takes_the_whole_width(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        settle(cx, window);
+
+        let text = "a long line of text ".repeat(8);
+        cx.update_window(window.into(), |_, window, cx| window.input(&text, cx))
+            .unwrap();
+        settle(cx, window);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let composer = window.find("composer").bounds();
+            let field = window.find("prompt-field").bounds();
+            let send = window.find("send").bounds();
+            // Nothing stands beside the text.
+            assert_eq!(field.size.width, composer.size.width);
+            assert!(send.top() >= field.bottom(), "{send:?} {field:?}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn prompt_keeps_its_size_as_typing_starts(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS, REPLY, TITLE]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        let typing_moves_nothing = |cx: &mut TestAppContext| {
+            settle(cx, window);
+            let bounds = |cx: &mut TestAppContext| {
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    window.find("composer").bounds()
+                })
+                .unwrap()
+            };
+            let empty = bounds(cx);
+            cx.update_window(window.into(), |_, window, cx| window.input("Hi", cx))
+                .unwrap();
+            settle(cx, window);
+            assert_eq!(bounds(cx), empty);
+        };
+        typing_moves_nothing(cx);
+
+        cx.update_window(window.into(), |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        wait(cx, window, &app, settled).await;
+        typing_moves_nothing(cx);
+    }
+
+    #[gpui_kit::test]
+    async fn a_click_under_the_text_goes_to_the_prompt(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        settle(cx, window);
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.blur(cx);
+            window.render_frame(cx);
+            let field = window.find("prompt-field").bounds();
+            // Well below the one line there is.
+            let blank = point(px(200.), field.size.height - px(8.));
+            assert!(blank.y > px(60.), "{field:?}");
+            window.click_at("prompt-field", blank, cx);
+            window.render_frame(cx);
+            window.input("Hi", cx);
+            assert_eq!(app.read(cx).input.read(cx).value(), "Hi");
         })
         .unwrap();
     }
@@ -5855,5 +6608,59 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    /// Draw until the layout has settled, as it goes by the last frame's.
+    fn settle(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+        for _ in 0..3 {
+            shows(cx, window, "composer");
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn new_chat_keeps_the_prompt_in_a_small_window(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (window, app) = open(cx, temp.path(), vec![MODELS]);
+        wait(cx, window, &app, |app, _| app.selected.is_some()).await;
+        cx.simulate_window_resize(window.into(), size(px(640.), px(400.)));
+        let inside = |cx: &mut TestAppContext| {
+            settle(cx, window);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let composer = window.find("composer").bounds();
+                assert!(
+                    composer.top() >= px(44.)
+                        && composer.bottom() <= px(400.)
+                        && composer.left() >= px(280.)
+                        && composer.right() <= px(640.),
+                    "{composer:?}"
+                );
+            })
+            .unwrap();
+        };
+        inside(cx);
+        assert!(shows(cx, window, "greeting"));
+
+        // The greeting stays for as long as there is room for it.
+        let grow = |cx: &mut TestAppContext, lines: usize| {
+            cx.update_window(window.into(), |_, window, cx| {
+                for _ in 0..lines {
+                    window.input("line", cx);
+                    window.press("shift-enter", cx);
+                }
+            })
+            .unwrap();
+            inside(cx);
+        };
+        grow(cx, 4);
+        assert!(shows(cx, window, "greeting"));
+        // Files on top of a long prompt leave none.
+        grow(cx, 8);
+        let file = temp.path().join("notes.txt");
+        std::fs::write(&file, "hi").unwrap();
+        attach(cx, window, &app, vec![file]).await;
+        inside(cx);
+        assert!(!shows(cx, window, "greeting"));
     }
 }

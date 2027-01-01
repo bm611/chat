@@ -2,6 +2,7 @@ mod app;
 mod attach;
 mod images;
 mod markdown;
+mod math;
 mod ollama;
 mod providers;
 mod store;

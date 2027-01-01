@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     store::{Message, Page},
+    theme::composer_shadow,
     widgets::tint,
 };
 
@@ -60,7 +61,7 @@ impl ChatApp {
             // Lines the badges up with the text below.
             .ml(px(-8.))
             .gap(px(8.))
-            .rounded_full()
+            .rounded(px(8.))
             .cursor_pointer()
             .text_size(px(13.))
             .text_color(theme.muted_foreground)
@@ -150,8 +151,11 @@ impl ChatApp {
         let list = match is_open {
             true => v_flex()
                 .p(px(6.))
-                .rounded(px(18.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(COMPOSER.border(cx))
                 .bg(COMPOSER.bg(cx))
+                .shadow(composer_shadow(cx))
                 .children(pages.map(|(n, page)| render_row(source(n), page, cx))),
             false => h_flex().flex_wrap().gap(px(8.)).children(
                 pages
@@ -213,8 +217,11 @@ fn render_card(id: SharedString, page: &Page, cx: &App) -> impl IntoElement + us
         .min_w(px(170.))
         .h(px(92.))
         .p(px(12.))
-        .rounded(px(16.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(COMPOSER.border(cx))
         .bg(COMPOSER.bg(cx))
+        .shadow(composer_shadow(cx))
         .justify_between()
         .child(
             div()
@@ -237,7 +244,7 @@ fn render_row(id: SharedString, page: &Page, cx: &App) -> impl IntoElement + use
         .px(px(10.))
         .py(px(9.))
         .gap(px(3.))
-        .rounded(px(12.))
+        .rounded(px(8.))
         .child(site_line(page, date, cx))
         .child(
             div()
