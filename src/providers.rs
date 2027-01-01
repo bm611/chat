@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 
 use crate::{
     ollama::{
-        ChatEvent, ChatOptions, MAX_SEARCH_ROUNDS, MAX_SEARCHES_AT_ONCE, ModelInfo, SEARCH_TOOL,
-        describe, search_all, search_tool, title_prompt, wanted_search,
+        CallFilter, ChatEvent, ChatOptions, LAST_SEARCH, MAX_SEARCH_ROUNDS, MAX_SEARCHES_AT_ONCE,
+        ModelInfo, SEARCH_TOOL, describe, retry_written_call, search_all, search_tool,
+        title_prompt, wanted_search,
     },
     store::{self, AttachmentContent, Message, ReplyStats, Role},
     web::Exa,
@@ -358,8 +359,10 @@ impl Cloud {
         }
         let mut stats = ReplyStats::default();
         let mut round = 0;
+        let can_search = exa.is_some();
+        let mut retried = false;
         loop {
-            // Without the tool, the model is left to answer.
+            // When it can't search again, the model is left to answer.
             let exa = exa.filter(|_| round < MAX_SEARCH_ROUNDS);
             let mut request = json!({
                 "model": model,
@@ -367,8 +370,12 @@ impl Cloud {
                 "stream": true,
                 "stream_options": { "include_usage": true },
             });
-            if exa.is_some() {
+            if can_search {
                 request["tools"] = json!([search_tool()]);
+            }
+            // Without the tool, DeepSeek asks for it anyway, as text.
+            if can_search && exa.is_none() {
+                request["tool_choice"] = json!("none");
             }
             if let Some(temperature) = options.temperature {
                 request["temperature"] = json!(temperature);
@@ -379,13 +386,25 @@ impl Cloud {
 
             let mut reply = Reply {
                 wanted: true,
+                filter: CallFilter::new(can_search),
                 ..Reply::default()
             };
             stats += self.stream(&request, |delta| {
                 reply.take(delta, &mut on_event);
                 reply.wanted
             })?;
+            let rest = reply.filter.finish();
+            if reply.wanted && !rest.is_empty() {
+                reply.content.push_str(&rest);
+                reply.wanted = on_event(ChatEvent::Text(rest));
+            }
             let wanted = reply.wanted;
+            if wanted && reply.filter.found_call && reply.tool_calls.is_empty() {
+                if !retry_written_call(&mut retried, &reply.content, &mut on_event)? {
+                    return Ok(stats);
+                }
+                continue;
+            }
             reply.tool_calls.truncate(MAX_SEARCHES_AT_ONCE);
             let Some(exa) = exa.filter(|_| wanted && !reply.tool_calls.is_empty()) else {
                 if wanted && round > 0 && reply.content.trim().is_empty() {
@@ -419,9 +438,15 @@ impl Cloud {
             let started = Instant::now();
             let results = search_all(exa, queries.collect(), &mut on_event);
             stats.total_duration += started.elapsed().as_nanos() as u64;
-            let Some(results) = results else {
+            let Some(mut results) = results else {
                 return Ok(stats);
             };
+            round += 1;
+            if round == MAX_SEARCH_ROUNDS
+                && let Some(last) = results.last_mut()
+            {
+                last.push_str(LAST_SEARCH);
+            }
             for ((ix, call), result) in reply.tool_calls.iter().enumerate().zip(results) {
                 messages.push(json!({
                     "role": "tool",
@@ -429,7 +454,6 @@ impl Cloud {
                     "content": result,
                 }));
             }
-            round += 1;
         }
     }
 
@@ -563,6 +587,7 @@ impl Cloud {
 struct Reply {
     content: String,
     tool_calls: Vec<ReplyCall>,
+    filter: CallFilter,
     wanted: bool,
 }
 
@@ -585,7 +610,7 @@ impl ReplyCall {
 
 impl Reply {
     fn take(&mut self, delta: Delta, on_event: &mut impl FnMut(ChatEvent) -> bool) {
-        let text = delta.content.unwrap_or_default();
+        let text = self.filter.take(&delta.content.unwrap_or_default());
         self.content.push_str(&text);
         for part in delta.tool_calls.unwrap_or_default() {
             let ix = part.index;
@@ -734,7 +759,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        ollama::tests::{accept, respond, serve},
+        ollama::tests::{PAGES, accept, respond, serve},
         store::{Attachment, Search},
     };
 
@@ -977,6 +1002,57 @@ mod tests {
         assert_eq!(together.key().as_deref(), Some("typed"));
         assert_eq!(together.name(), "openrouter.ai");
         assert!(!serde_json::to_string(&together).unwrap().contains("env"));
+    }
+
+    #[test]
+    fn ends_with_an_answer_after_the_last_search() {
+        const CALL: (&str, &str) = (
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"rust\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n",
+        );
+        // The marker arrives in two pieces, after some text.
+        const WRITTEN: (&str, &str) = (
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"One more.\\n<｜DS\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ML｜ calls>\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        let chat = |last: [(&'static str, &'static str); 2]| {
+            let exa = Exa::at(&format!("http://{}", serve(vec![PAGES; 3])), "key");
+            let (host, server) = record([vec![CALL; 3], last.to_vec()].concat());
+            let mut text = String::new();
+            let options = ChatOptions::default();
+            let result = Cloud::new(&host, "k").chat_with(
+                "m",
+                &[user("Rust?")],
+                None,
+                Some(&exa),
+                &options,
+                |event| {
+                    if let ChatEvent::Text(piece) = event {
+                        text.push_str(&piece);
+                    }
+                    true
+                },
+            );
+            (server.join().unwrap(), text, result)
+        };
+
+        let (requests, text, result) = chat([WRITTEN, STREAM]);
+        result.unwrap();
+        assert_eq!(text, "One more.\n\n\nHello");
+        let told = |request: &Value| {
+            let last = request["messages"].as_array().unwrap().last().unwrap();
+            last["content"].as_str().unwrap().ends_with(LAST_SEARCH)
+        };
+        assert!(requests[2].get("tool_choice").is_none() && !told(&requests[2]));
+        for request in &requests[3..] {
+            assert_eq!(request["tools"][0]["function"]["name"], SEARCH_TOOL);
+            assert_eq!(request["tool_choice"], "none");
+            assert!(told(request));
+        }
+
+        let (_, text, result) = chat([WRITTEN, WRITTEN]);
+        assert!(result.unwrap_err().to_string().contains("kept asking"));
+        assert!(!text.contains("DSML"), "{text}");
     }
 
     #[test]
