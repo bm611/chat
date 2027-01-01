@@ -72,10 +72,10 @@ Math in a reply is typeset, whether it is written between `\( \)`, `\[ \]` or
 dollar signs. Selecting a formula copies its LaTeX.
 
 [Mermaid](https://mermaid.js.org) code in a reply is drawn as a diagram once all of
-it is there: flowcharts, sequence diagrams, timelines, pie charts and more. Ask
-for a diagram if a model doesn't make one by itself. The button on it copies the
-code. Code with a mistake in it stays code. Links and images in diagrams are left
-out.
+it is there: flowcharts, sequence diagrams, timelines, pie charts and more. Models
+are told so with every chat, ahead of your own system prompt. The button on a
+diagram copies its code. Code with a mistake in it stays code. Links and images in
+diagrams are left out.
 
 Click **+** below the prompt to attach images, PDFs and text files, code
 included. Only models with vision can see images; any model can read the rest.

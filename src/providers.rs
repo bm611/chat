@@ -353,10 +353,7 @@ impl Cloud {
         mut on_event: impl FnMut(ChatEvent) -> bool,
     ) -> Result<ReplyStats> {
         let mut messages = request_messages(messages, images, exa.is_some());
-        let system = options.system_prompt.trim();
-        if !system.is_empty() {
-            messages.insert(0, json!({ "role": "system", "content": system }));
-        }
+        messages.insert(0, options.system_message());
         let mut stats = ReplyStats::default();
         let mut round = 0;
         let can_search = exa.is_some();

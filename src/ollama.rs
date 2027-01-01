@@ -22,6 +22,14 @@ const DEFAULT_PORT: u16 = 11434;
 const TITLE_EXCERPT_CHARS: usize = 1000;
 
 pub(crate) const SEARCH_TOOL: &str = "web_search";
+
+/// Models can't know that diagrams are drawn, and make do with text otherwise.
+/// This has no rules for the syntax: small models that think go round in
+/// circles over them. `diagram` mends the usual mistakes instead.
+pub(crate) const ABOUT_APP: &str = "This app draws Mermaid. When a diagram helps, or the user asks \
+    for one, write it in a ```mermaid code block, never as ASCII or box-drawing art. Keep each \
+    diagram small, and use several for a big topic. Don't add diagrams to simple answers.";
+
 /// How often a model may search again after seeing results, and how much at
 /// once, before it has to answer.
 pub(crate) const MAX_SEARCH_ROUNDS: usize = 3;
@@ -108,6 +116,15 @@ pub struct ChatOptions {
     /// `Some(true)` turns extended thinking on, `Some(false)` off, and `None`
     /// leaves it to the model.
     pub thinking: Option<bool>,
+}
+
+impl ChatOptions {
+    /// What the app can show, and then what the user asks of every reply, which
+    /// so has the last word.
+    pub(crate) fn system_message(&self) -> Value {
+        let content = format!("{ABOUT_APP}\n\n{}", self.system_prompt.trim());
+        json!({ "role": "system", "content": content.trim_end() })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -317,10 +334,7 @@ impl Ollama {
     ) -> Result<ReplyStats> {
         let has_attachments = messages.iter().any(|m| !m.attachments.is_empty());
         let mut messages = request_messages(messages, images, exa.is_some());
-        let system = options.system_prompt.trim();
-        if !system.is_empty() {
-            messages.insert(0, json!({ "role": "system", "content": system }));
-        }
+        messages.insert(0, options.system_message());
         let context = match has_attachments {
             true => self.context_for(model, &messages)?,
             false => None,
@@ -1026,7 +1040,10 @@ pub mod tests {
         let request: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
         assert_eq!(
             request["messages"],
-            json!([{ "role": "assistant", "content": "hi" }])
+            json!([
+                ChatOptions::default().system_message(),
+                { "role": "assistant", "content": "hi" },
+            ])
         );
         assert!(request.get("tools").is_none());
     }
@@ -1095,10 +1112,10 @@ pub mod tests {
 
         assert_eq!(requests[0]["tools"][0]["function"]["name"], "web_search");
         let sent = &requests[1]["messages"];
-        assert_eq!(sent[1]["thinking"], "hm");
-        assert_eq!(sent[1]["tool_calls"][0]["id"], "c1");
-        assert_eq!(sent[2]["role"], "tool");
-        let results = sent[2]["content"].as_str().unwrap();
+        assert_eq!(sent[2]["thinking"], "hm");
+        assert_eq!(sent[2]["tool_calls"][0]["id"], "c1");
+        assert_eq!(sent[3]["role"], "tool");
+        let results = sent[3]["content"].as_str().unwrap();
         assert!(results.contains("Rust 1.101"), "{results}");
 
         // A follow-up still knows what was found.
@@ -1119,7 +1136,10 @@ pub mod tests {
             .iter()
             .map(|m| m["role"].as_str().unwrap())
             .collect();
-        assert_eq!(roles, ["user", "assistant", "tool", "assistant", "user"]);
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "assistant", "user"]
+        );
     }
 
     #[test]
@@ -1169,7 +1189,7 @@ pub mod tests {
             chat_with(vec![SEARCH_CALL, ANSWER], &exa, &[user("Rust?")]);
         assert!(result.is_ok());
         assert_eq!(searches[0].error.as_deref(), Some("Exa: Invalid API key"));
-        let told = requests[1]["messages"][2]["content"].as_str().unwrap();
+        let told = requests[1]["messages"][3]["content"].as_str().unwrap();
         assert!(told.contains("Invalid API key"), "{told}");
     }
 
@@ -1357,6 +1377,13 @@ pub mod tests {
     }
 
     #[test]
+    fn says_that_diagrams_are_drawn() {
+        let message = ChatOptions::default().system_message();
+        assert_eq!(message, json!({ "role": "system", "content": ABOUT_APP }));
+        assert!(ABOUT_APP.contains("```mermaid"));
+    }
+
+    #[test]
     fn sends_prompt_options_and_system_prompt() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let ollama = Ollama::new(&listener.local_addr().unwrap().to_string());
@@ -1378,7 +1405,8 @@ pub mod tests {
         let temperature = request["options"]["temperature"].as_f64().unwrap();
         assert!((temperature - 0.3).abs() < 1e-6, "{temperature}");
         assert_eq!(request["messages"][0]["role"], "system");
-        assert_eq!(request["messages"][0]["content"], "Be brief.");
+        let system = request["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(system, format!("{ABOUT_APP}\n\nBe brief."));
         assert_eq!(request["messages"][1]["role"], "user");
     }
 }

@@ -6116,7 +6116,7 @@ mod tests {
 
         let requests: Vec<String> = received.iter().collect();
         let sent: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
-        let content = sent["messages"][0]["content"].as_str().unwrap();
+        let content = sent["messages"][1]["content"].as_str().unwrap();
         assert!(
             content.contains("<file name=\"plan.pdf\">\nRevenue was 42"),
             "{content}"

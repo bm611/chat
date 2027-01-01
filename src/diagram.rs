@@ -27,19 +27,8 @@ mod css;
 /// The release is noted in `assets/pele/README.md`.
 const PELE: &str = include_str!("../assets/pele/pele.global.js");
 
-/// Draws a diagram, or gives nothing when Pele can't read it. Images are left
-/// out as they could be files of this computer, and links as they can't be
-/// clicked.
-const DRAW: &str = "(source, maxWidth, fontSize) => {
-    try {
-        const options = { maxWidth, fontSize, links: false, images: false };
-        const { svg, width, height } = pele.render(source, options);
-        return [svg, String(width), String(height)];
-    } catch (error) {
-        if (error instanceof pele.PeleError) return [];
-        throw error;
-    }
-}";
+/// Draws a diagram, or gives nothing when Pele can't read it.
+const DRAW: &str = include_str!("diagram/draw.js");
 
 /// What Pele fits a diagram into, where it can: the width of a reply, less the
 /// card's padding.
@@ -318,6 +307,36 @@ mod tests {
         let pele = Pele::new().unwrap();
         for source in ["", "hello", "flowchart LR\nA[oops --> B", "pie\n\"A\" : x"] {
             assert!(pele.draw(source, &[]).unwrap().is_none(), "{source}");
+        }
+    }
+
+    #[test]
+    fn mends_labels() {
+        let pele = Pele::new().unwrap();
+        for (line, labels) in [
+            (
+                r#"A[See "Log in" / "Sign up"] --> B[Done]"#,
+                &["See", "Done"][..],
+            ),
+            ("A --> B[Server (Apache/Nginx)]", &["Server (Apache/Nginx)"]),
+            ("A --> B[Queue (Kafka)]:::busy", &["Queue (Kafka)"]),
+            (
+                "A{Valid (yes)?} -->|no (retry)| B(Try [again])",
+                &["no (retry)"],
+            ),
+            ("A --> [Session active]", &["Session active"]),
+            (
+                "subgraph S [Back end (Go)]\nA --> B\nend",
+                &["Back end (Go)"],
+            ),
+        ] {
+            let source = format!("flowchart TD\n{line}");
+            let drawing = pele.draw(&source, &[]).unwrap();
+            let drawing = drawing.unwrap_or_else(|| panic!("not drawn: {line}"));
+            let svg = str::from_utf8(drawing.image.bytes()).unwrap();
+            for label in labels {
+                assert!(svg.contains(label), "{label} isn't in {line}:\n{svg}");
+            }
         }
     }
 
