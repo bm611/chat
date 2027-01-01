@@ -1,19 +1,34 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#3a3a40"/>
-      <stop offset="1" stop-color="#0e0e11"/>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#33343b"/>
+      <stop offset="1" stop-color="#121316"/>
     </linearGradient>
     <linearGradient id="bubble" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="1" stop-color="#e4e4ea"/>
+      <stop offset="1" stop-color="#e6e7ec"/>
     </linearGradient>
+    <linearGradient id="ember" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff8a4f"/>
+      <stop offset="1" stop-color="#f2621b"/>
+    </linearGradient>
+    <!-- The wash of the app's prompt: a model's color over the ember. -->
+    <radialGradient id="above" gradientUnits="userSpaceOnUse" cx="130" cy="60" r="500">
+      <stop offset="0" stop-color="#35b592" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#35b592" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="below" gradientUnits="userSpaceOnUse" cx="150" cy="980" r="620">
+      <stop offset="0" stop-color="#ff6a1f" stop-opacity="0.8"/>
+      <stop offset="1" stop-color="#ff6a1f" stop-opacity="0"/>
+    </radialGradient>
   </defs>
   <!-- macOS icons leave a 100 px margin around an 824 px rounded square. -->
-  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
-  <path fill="url(#bubble)" d="M 352 292 H 672 A 100 100 0 0 1 772 392 V 572 A 100 100 0 0 1 672 672 H 500 L 382 774 A 14 14 0 0 1 359 763 V 672 H 352 A 100 100 0 0 1 252 572 V 392 A 100 100 0 0 1 352 292 Z"/>
-  <!-- A reply being typed: one full line, then a short one with a cursor. -->
-  <rect x="348" y="394" width="328" height="52" rx="26" fill="#1c1c20"/>
-  <rect x="348" y="514" width="164" height="52" rx="26" fill="#1c1c20"/>
-  <rect x="546" y="494" width="44" height="92" rx="12" fill="#ff7a3d"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#above)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#below)"/>
+  <path fill="url(#bubble)" d="M 344 256 H 680 A 108 108 0 0 1 788 364 V 562 A 108 108 0 0 1 680 670 H 512 L 388 782 A 16 16 0 0 1 361 770 V 670 H 344 A 108 108 0 0 1 236 562 V 364 A 108 108 0 0 1 344 256 Z"/>
+  <!-- A reply being typed: two of the app's pixels, then its cursor. -->
+  <rect x="330" y="413" width="100" height="100" rx="22" fill="#1b1c20"/>
+  <rect x="456" y="413" width="100" height="100" rx="22" fill="#1b1c20"/>
+  <rect x="594" y="353" width="100" height="220" rx="24" fill="url(#ember)"/>
 </svg>

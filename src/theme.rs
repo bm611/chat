@@ -1,12 +1,13 @@
-//! The look of the app: a light and a dark theme, set in Google Sans
-//! Flex. The colors are OpenPixel's. The system decides which one shows.
+//! The look of the app: a light and a dark theme, set in Proxima where the
+//! computer has it, and else in Google Sans Flex. The colors are those of the icon: graphite, white and the ember of
+//! its cursor. The system decides which theme shows.
 
 use std::{borrow::Cow, rc::Rc};
 
 use gpui_kit::{
-    App, Rgba,
+    App, BoxShadow, Rgba, black,
     component::{ActiveTheme as _, Theme, ThemeConfig},
-    rgb,
+    px, rgb,
 };
 
 /// A background and its border, which have no slot of their own in the theme
@@ -36,30 +37,51 @@ impl Surface {
 
 /// What the user wrote.
 pub const BUBBLE: Surface = Surface {
-    light: (0xeef3f9, 0xd3dbe6),
-    dark: (0x282a2c, 0x3a3d40),
+    light: (0xecedf1, 0xe0e1e6),
+    dark: (0x2a2b31, 0x36373e),
 };
+/// The prompt, and the cards of web sources.
 pub const COMPOSER: Surface = Surface {
-    light: (0xf0f4f9, 0xd7dee7),
-    dark: (0x1e1f20, 0x333537),
+    light: (0xffffff, 0xdddee3),
+    dark: (0x222327, 0x313238),
+};
+/// The prompt while it is typed in. Only its border is stronger: the caret is
+/// already ember, and an ember border would never be off.
+pub const FOCUSED: Surface = Surface {
+    light: (0xffffff, 0xb4b6bf),
+    dark: (0x222327, 0x4b4d56),
 };
 pub const ACTIVE_ROW: Surface = Surface {
-    light: (0xe3e8ef, 0xe3e8ef),
-    dark: (0x333537, 0x333537),
+    light: (0xeff0f3, 0xeff0f3),
+    dark: (0x313238, 0x313238),
 };
-/// A sidebar row under the pointer.
+/// A row or a card under the pointer.
 pub const HOVERED_ROW: Surface = Surface {
-    light: (0xe9eef5, 0xe9eef5),
-    dark: (0x282a2c, 0x282a2c),
+    light: (0xf3f4f6, 0xf3f4f6),
+    dark: (0x27282d, 0x27282d),
 };
 /// A control that is switched on. The border is the color of its text.
 pub const SELECTED: Surface = Surface {
-    light: (0xd3e3fd, 0x041e49),
-    dark: (0x1f3760, 0xd3e3fd),
+    light: (0xfbe3d6, 0x8a3608),
+    dark: (0x42281b, 0xffb591),
 };
+
+/// What lifts the prompt off the sheet.
+pub fn composer_shadow(cx: &App) -> Vec<BoxShadow> {
+    let strength = if cx.theme().is_dark() { 3. } else { 1. };
+    let shadow = |y: f32, blur: f32, alpha: f32| {
+        BoxShadow::new(px(0.), px(y), black().opacity(alpha * strength)).blur_radius(px(blur))
+    };
+    vec![shadow(1., 2., 0.04), shadow(6., 18., 0.06)]
+}
 
 /// For headings, in the one weight it has.
 pub const DISPLAY_FONT: &str = "Faculty Glyphic";
+
+/// What the app is set in, the first that is installed. They are sold, so they
+/// can't be bundled, but macOS comes with Proxima Nova. Without any, it is the
+/// font in the theme files.
+const TEXT_FONTS: [&str; 2] = ["Proxima Vara", "Proxima Nova"];
 
 /// The dot beside a chat that isn't busy.
 pub const IDLE: u32 = 0x5bb974;
@@ -86,12 +108,25 @@ pub fn init(cx: &mut App) {
         eprintln!("could not load the bundled fonts: {err}");
     }
 
-    let [light, dark] = [LIGHT, DARK].map(|file| Rc::new(parse(file)));
+    let text_font = text_font(&cx.text_system().all_font_names());
+    let [light, dark] = [LIGHT, DARK].map(|file| {
+        let mut theme = parse(file);
+        if let Some(font) = text_font {
+            theme.font_family = Some(font.into());
+        }
+        Rc::new(theme)
+    });
     Theme::update(cx, |theme| {
         theme.light_theme = light;
         theme.dark_theme = dark;
     });
     Theme::sync_system_appearance(None, cx);
+}
+
+fn text_font(installed: &[String]) -> Option<&'static str> {
+    TEXT_FONTS
+        .into_iter()
+        .find(|font| installed.iter().any(|name| name == font))
 }
 
 fn parse(file: &str) -> ThemeConfig {
@@ -101,6 +136,24 @@ fn parse(file: &str) -> ThemeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uses_the_best_font_there_is() {
+        let pick = |names: &[&str]| {
+            text_font(
+                &names
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(pick(&["Arial", "Proxima Nova"]), Some("Proxima Nova"));
+        assert_eq!(
+            pick(&["Proxima Nova", "Proxima Vara"]),
+            Some("Proxima Vara")
+        );
+        assert_eq!(pick(&["Arial"]), None);
+    }
 
     /// A color missing from one file would silently fall back to the kit's.
     #[test]

@@ -103,12 +103,7 @@ impl ChatApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
-        let sidebar = if self.sidebar_open {
-            SIDEBAR_WIDTH
-        } else {
-            px(0.)
-        };
-        let width = window.viewport_size().width - sidebar - LIBRARY_PADDING * 2.;
+        let width = self.panel_width(window) - LIBRARY_PADDING * 2.;
         let columns = ((width + TILE_GAP) / (TILE_WIDTH + TILE_GAP)).max(1.) as u16;
         let count = match self.library.len() {
             1 => "1 image".to_string(),
@@ -208,7 +203,7 @@ impl ChatApp {
             .aria_label(prompt.clone())
             .w_full()
             .aspect_ratio(1.)
-            .rounded(px(16.))
+            .rounded(px(12.))
             .bg(cx.theme().muted)
             .cursor_pointer()
             .hover(|this| this.opacity(0.88))
@@ -222,11 +217,12 @@ impl ChatApp {
                     img(self.store.thumbnail_path(&item.picture))
                         .size_full()
                         .object_fit(ObjectFit::Cover)
-                        .rounded(px(16.)),
+                        .rounded(px(12.)),
                 )
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_chat(Some(chat.clone()), window, cx);
+                this.unpin();
                 this.scroller
                     .update(cx, |s, cx| s.scroll_to_item(message, cx));
             }))

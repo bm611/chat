@@ -155,7 +155,7 @@ impl ChatApp {
                 Body::Text(_) => None,
             };
             file_chip(("attachment", ix).into(), &draft.name, preview, cx)
-                .bg(cx.theme().background)
+                .bg(cx.theme().muted)
                 .pr(px(8.))
                 .child(remove)
         });
@@ -257,7 +257,7 @@ fn sent_image(id: SharedString, name: &str, path: &Path, cx: &App) -> AnyElement
                 .items_center()
                 .justify_center()
                 .text_center()
-                .rounded(px(18.))
+                .rounded(px(12.))
                 .bg(muted)
                 .text_size(LABEL_SIZE)
                 .text_color(muted_foreground)
@@ -270,7 +270,7 @@ fn sent_image(id: SharedString, name: &str, path: &Path, cx: &App) -> AnyElement
         .aria_label(label)
         .flex_shrink_0()
         .size(SENT_IMAGE_SIZE)
-        .rounded(px(18.))
+        .rounded(px(12.))
         .cursor_pointer()
         .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
         .on_click(move |_, _, cx| cx.open_with_system(&open))
@@ -293,7 +293,7 @@ fn file_chip(
         .pl(px(6.))
         .gap(px(8.))
         .items_center()
-        .rounded(px(14.))
+        .rounded(px(10.))
         .text_size(px(13.))
         .text_color(cx.theme().foreground)
         .child(match preview {

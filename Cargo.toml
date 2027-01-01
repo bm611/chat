@@ -43,6 +43,14 @@ pdf-extract = "0.12"
 # Processor and memory use. The version gpui-kit already depends on.
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 
+# Math in replies: LaTeX parsed and laid out as KaTeX does, drawn by GPUI.
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-types = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+# Outlines of the KaTeX glyphs that GPUI's text system won't load.
+ttf-parser = "0.25"
+
 # Less debug info keeps dev builds quick to compile and link.
 [profile.dev]
 debug = "line-tables-only"

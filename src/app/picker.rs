@@ -1,7 +1,11 @@
 //! The quick model picker above the prompt: every model in a short list, the
 //! ones for chatting apart from the ones for images.
 
-use gpui_kit::component::{popover::Popover, separator::Separator};
+use gpui_kit::component::{
+    button::{ButtonCustomVariant, ButtonVariants as _},
+    popover::Popover,
+    separator::Separator,
+};
 
 use super::*;
 use crate::widgets::model_glyph;
@@ -9,6 +13,8 @@ use crate::widgets::model_glyph;
 const PICKER_WIDTH: Pixels = px(310.);
 /// Room for the prompt under the list, and for a margin above it.
 const PICKER_CLEARANCE: Pixels = px(230.);
+/// What the picker has besides the list of models, and a margin.
+const PICKER_CHROME: Pixels = px(96.);
 
 impl ChatApp {
     pub(super) fn set_picker_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -28,6 +34,19 @@ impl ChatApp {
             (None, None) => "Select a model".into(),
         };
         let color = cx.theme().sidebar_foreground;
+        // The glyph says whose color the prompt has.
+        let glyph = self
+            .selected
+            .as_deref()
+            .map(|model| model_glyph(model, 16.));
+        // A fill that is seen over the prompt's colors as much as on white.
+        let fill = |strength: f32| cx.theme().foreground.opacity(strength);
+        let look = ButtonCustomVariant::new(cx)
+            // The kit shows a fifth of this one until it is hovered.
+            .color(fill(0.4))
+            .foreground(color)
+            .hover(fill(0.12))
+            .active(fill(0.15));
         // Only what is out of the ordinary gets a mark.
         let dot = |color: Hsla| {
             div()
@@ -55,19 +74,22 @@ impl ChatApp {
         let picker_tip: SharedString = format!("{name} · {status_tip}. Choose a model").into();
         let (app, content) = (cx.weak_entity(), cx.weak_entity());
         Popover::new("model-popover")
-            .anchor(Anchor::BottomCenter)
+            .anchor(match self.opens_down {
+                true => Anchor::TopRight,
+                false => Anchor::BottomRight,
+            })
             .arrow(true)
             .open(self.picker_open)
             .track_focus(&self.picker_focus)
             .w(PICKER_WIDTH)
             .p(px(8.))
-            .rounded(px(20.))
+            .rounded(px(14.))
             .trigger(
                 Button::new("model-picker")
-                    .ghost()
-                    .h(px(32.))
+                    .custom(look)
+                    .h(px(36.))
                     .px(px(10.))
-                    .rounded(ButtonRounded::Size(px(16.)))
+                    .rounded(ButtonRounded::Size(px(10.)))
                     .tooltip(picker_tip)
                     .child(
                         h_flex()
@@ -76,6 +98,7 @@ impl ChatApp {
                             .text_size(px(13.))
                             .font_medium()
                             .text_color(color)
+                            .children(glyph)
                             .children(mark)
                             .child(div().max_w(px(160.)).truncate().child(name))
                             .child(Icon::new(LucideIcon::ChevronDown).size(px(14.))),
@@ -157,7 +180,12 @@ impl ChatApp {
                 .text_color(muted)
                 .child(text)
         };
-        let max_height = (window.viewport_size().height - PICKER_CLEARANCE).max(px(120.));
+        // As tall as the side it opens on allows. In a short window it may
+        // cover the prompt instead of becoming too short to use.
+        let viewport = window.viewport_size().height;
+        let max_height = (self.room_beside_composer(window) - PICKER_CHROME)
+            .max((viewport - PICKER_CLEARANCE).min(px(220.)))
+            .max(px(120.));
         v_flex()
             .id("picker")
             .test_support()
@@ -309,7 +337,7 @@ fn picker_row(
         .py(px(7.))
         .gap(px(10.))
         .items_center()
-        .rounded(px(12.))
+        .rounded(px(8.))
         .cursor_pointer()
         .hover(move |this| this.bg(hovered))
         .focus_visible(move |this| this.bg(hovered))

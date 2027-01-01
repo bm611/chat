@@ -1,6 +1,7 @@
-//! Model replies: Markdown, with a header bar on each code block.
+//! Model replies: Markdown, with a header bar on each code block and math
+//! typeset.
 
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 use gpui_kit::{
     component::{
@@ -14,6 +15,8 @@ use gpui_kit::{
     *,
 };
 
+use crate::math;
+
 const CODE_BLOCK: &str = "chat-code-block";
 
 struct Code {
@@ -23,7 +26,7 @@ struct Code {
 
 /// Shared, so a view recognizes the same extensions on every frame.
 static EXTENSIONS: LazyLock<MarkdownExtensions> = LazyLock::new(|| {
-    MarkdownExtensions::default()
+    math::extend(MarkdownExtensions::default())
         .block_parser(|node, cx| {
             let Node::Code(code) = node else { return None };
             Some(
@@ -41,10 +44,15 @@ static EXTENSIONS: LazyLock<MarkdownExtensions> = LazyLock::new(|| {
         .block_renderer(CODE_BLOCK, render_code_block)
 });
 
-/// Render a reply. `id` must be unique in the window.
-pub fn reply(id: SharedString, text: String, cx: &App) -> TextView {
+/// Render a reply. `id` must be unique in the window. While `streaming`, a
+/// formula that isn't closed yet is held back.
+pub fn reply(id: SharedString, text: String, streaming: bool, cx: &App) -> TextView {
+    let text = match math::rewrite(&text, streaming) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(rewritten) => rewritten,
+    };
     let inline_code = StyleRefinement::default()
-        .text_color(cx.theme().link)
+        .text_color(cx.theme().foreground)
         .bg(cx.theme().muted)
         .rounded(px(4.));
     TextView::markdown(id, text)
@@ -118,7 +126,46 @@ fn fenced(code: &Code) -> String {
 #[cfg(test)]
 mod tests {
     // Not `*`: that would bring in GPUI's own `test` macro.
-    use super::{Code, fenced};
+    use super::{Code, fenced, reply};
+    use gpui_kit::{
+        AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, Window,
+        base::Root,
+        div, px, size,
+        test::{TestQueryExt as _, TestWindowExt as _},
+    };
+
+    struct Reply(&'static str);
+
+    impl Render for Reply {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(reply("reply".into(), self.0.into(), false, cx))
+        }
+    }
+
+    /// The whole way from a reply's text to the formulas in the window.
+    #[gpui_kit::test]
+    fn replies_typeset_their_math(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let window = cx.open_window(size(px(800.), px(600.)), |window, cx| {
+            let view = cx
+                .new(|_| Reply("It costs $5, so \\(x^2\\) and:\n\n- \\[\\frac{1}{2}\\]\n\n`$a$`"));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Math: x^2").is_some());
+            assert!(window.try_find_by_label("Math: \\frac{1}{2}").is_some());
+            assert!(window.try_find_by_label("Math: a").is_none());
+        })
+        .unwrap();
+    }
 
     #[test]
     fn fences_are_longer_than_any_in_the_code() {
