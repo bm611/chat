@@ -1120,6 +1120,7 @@ dependencies = [
  "ratex-parser",
  "ratex-types",
  "rquickjs",
+ "rust-embed",
  "serde",
  "serde_json",
  "sysinfo",

@@ -208,8 +208,13 @@ weights, and Faculty Glyphic for headings. Math is set in the KaTeX fonts, from
 the `ratex-katex-fonts` crate. All are under the SIL Open Font License; see
 `assets/fonts`.
 
+## Icons
+
+The icons are from [Jelly](https://madeofjelly.com) by Minwook Shin, in one color
+so they take on the app's. `assets/jelly` says how to add one.
+
 ## License
 
-[MIT](LICENSE). The fonts have their own license, as above, and so does Pele, in
-`assets/pele`. Models aren't part
-of the app, and each comes with its own terms.
+[MIT](LICENSE). The fonts have their own license, as above, and so do Pele, in
+`assets/pele`, and the icons, in `assets/jelly`. Models aren't part of the app,
+and each comes with its own terms.

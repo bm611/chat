@@ -101,7 +101,7 @@ impl ChatApp {
                             .children(glyph)
                             .children(mark)
                             .child(div().max_w(px(160.)).truncate().child(name))
-                            .child(Icon::new(LucideIcon::ChevronDown).size(px(14.))),
+                            .child(label_icon(LucideIcon::ChevronDown).size(px(14.))),
                     ),
             )
             .on_open_change(move |open, _, cx| {
@@ -235,7 +235,7 @@ impl ChatApp {
             .child(
                 picker_row("manage-models".into(), cx)
                     .aria_label("Manage models")
-                    .child(Icon::new(LucideIcon::LayoutGrid).size(px(16.)))
+                    .child(label_icon(LucideIcon::LayoutGrid).size(px(16.)))
                     .child("Manage models…")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_picker_open(false, cx);

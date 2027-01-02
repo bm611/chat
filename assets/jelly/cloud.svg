@@ -1,0 +1,3 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="-12 -12 24 24"><mask id="m" maskUnits="userSpaceOnUse" x="-12" y="-12" width="24" height="24"><g fill="white">
+<path d="M-10.94 2.29C-10.94-.73-9.02-3.04-6.54-3.11C-5.58-9.76 4.02-10.08 5.8-3.94C11.95-4.21 13.22 6.84 6.79 7.38C4.19 7.59 4.41 6.25 2.31 7.53C.61 8.62-1.5 8.72-3.12 7.48C-4.89 6.18-5.09 7.59-7.31 7.16C-9.53 6.74-10.94 5.04-10.94 2.29Z" />
+<g fill="white"><path d="M-4 1.18q1-1.85 2 0" fill="none" stroke="white" stroke-width="1.54" stroke-linecap="round" /><rect x="1.85" y="-.95" width="2.35" height="3.5" rx="1.17" /></g></g></mask><rect x="-12" y="-12" width="24" height="24" mask="url(#m)"/></svg>

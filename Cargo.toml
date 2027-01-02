@@ -50,6 +50,8 @@ ratex-types = "0.1.16"
 ratex-katex-fonts = "0.1.16"
 # Outlines of the KaTeX glyphs that GPUI's text system won't load.
 ttf-parser = "0.25"
+# Bundles the icons in assets/jelly. Already a dependency of gpui-kit.
+rust-embed = { version = "8", features = ["include-exclude"] }
 # Runs Pele, the JavaScript in assets/pele that draws Mermaid diagrams.
 rquickjs = "0.15"
 

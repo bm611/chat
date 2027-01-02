@@ -71,8 +71,8 @@ use crate::{
     usage::{Meter, Usage},
     web::{self, Exa},
     widgets::{
-        CopyButton, PROMPT_RADIUS, Pulse, Thinking, Waiting, chip, icon_button, main_button,
-        message_button, model_glyph, prompt_glow, send_button, tint,
+        CopyButton, PROMPT_RADIUS, Pulse, Thinking, Waiting, chip, icon_button, label_icon,
+        main_button, message_button, model_glyph, prompt_glow, send_button, tint,
     },
 };
 
@@ -2576,7 +2576,7 @@ impl ChatApp {
                         .tooltip("Regenerate with another model")
                         .child(
                             author.child(
-                                Icon::new(LucideIcon::ChevronDown)
+                                label_icon(LucideIcon::ChevronDown)
                                     .size(px(13.))
                                     .text_color(muted),
                             ),
@@ -3089,7 +3089,7 @@ impl ChatApp {
         let image_model = self.image_model();
         let missing = image_model.filter(|model| !self.installed.contains(model));
         let action = if self.is_replying() {
-            send_button("stop", LucideIcon::Square, "Stop", false, cx)
+            send_button("stop", LucideIcon::CircleStop, "Stop", false, cx)
                 .tooltip_with_action("Stop", &StopGenerating, Some(KEY_CONTEXT))
                 .on_click(cx.listener(|this, _, _, cx| this.stop_reply(cx)))
         } else if let Some(model) = missing {
@@ -3581,7 +3581,7 @@ fn nav_row(
         .aria_label(label)
         .gap(px(9.))
         .map(|this| mark_row(this, is_open, cx))
-        .child(Icon::new(icon).size(px(16.)))
+        .child(label_icon(icon).size(px(16.)))
         .child(label)
 }
 

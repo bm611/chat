@@ -67,7 +67,7 @@ impl ChatApp {
             .text_color(theme.muted_foreground)
             .hover(move |this| this.bg(hovered))
             .child(match sites.is_empty() {
-                true => Icon::new(LucideIcon::Globe)
+                true => label_icon(LucideIcon::Globe)
                     .size(px(15.))
                     .into_any_element(),
                 false => h_flex()
@@ -84,7 +84,7 @@ impl ChatApp {
             })
             .child(label)
             .child(
-                Icon::new(match is_open {
+                label_icon(match is_open {
                     true => LucideIcon::ChevronUp,
                     false => LucideIcon::ChevronDown,
                 })

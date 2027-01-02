@@ -571,7 +571,7 @@ impl ChatApp {
                 .font_medium()
                 .text_size(px(12.5))
                 .text_color(cx.theme().muted_foreground)
-                .child(Icon::new(LucideIcon::CircleCheck).size(px(15.)))
+                .child(label_icon(LucideIcon::CircleCheck).size(px(15.)))
                 .child(ready)
                 .into_any_element();
         }
@@ -698,7 +698,7 @@ impl ChatApp {
                         .gap(px(3.))
                         .items_center()
                         .child("Model card")
-                        .child(Icon::new(LucideIcon::ArrowUpRight).size(px(12.))),
+                        .child(label_icon(LucideIcon::ArrowUpRight).size(px(12.))),
                 ),
         )
         .into_any_element()
@@ -788,7 +788,7 @@ fn render_card(card: Card, actions: AnyElement, cx: &App) -> AnyElement {
             .line_height(px(16.))
             .text_color(color)
             .child(
-                Icon::new(icon)
+                label_icon(icon)
                     .size(px(14.))
                     .mt(px(1.))
                     .flex_shrink_0()

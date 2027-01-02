@@ -1,6 +1,7 @@
 mod app;
 mod attach;
 mod diagram;
+mod icons;
 mod images;
 mod markdown;
 mod math;
@@ -41,7 +42,7 @@ const SETTINGS_KEY: &str = if IS_MAC { "cmd-," } else { "ctrl-," };
 
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(icons::Icons)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx| {
             gpui_kit::init(cx);

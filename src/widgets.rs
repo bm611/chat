@@ -600,6 +600,13 @@ fn field_pixels(
     pixels
 }
 
+/// An icon in a line of text. Capitals sit half a point above the middle of their
+/// line, so the icon does too. The little more makes it a whole pixel, and not
+/// none, on a screen with one pixel per point.
+pub fn label_icon(icon: impl Into<Icon>) -> Icon {
+    icon.into().relative().top(px(-0.6))
+}
+
 /// A small label on a banner.
 pub fn pill(
     icon: Option<LucideIcon>,
@@ -629,7 +636,7 @@ pub fn pill(
         .line_height(px(16.))
         .font_medium()
         .text_color(text)
-        .children(icon.map(|icon| Icon::new(icon).size(px(13.)).text_color(text)))
+        .children(icon.map(|icon| label_icon(icon).size(px(13.)).text_color(text)))
         .child(label.into())
 }
 
@@ -652,7 +659,7 @@ pub fn tint_button(
         .bg(rgb(tint))
         .text_color(text)
         .when_some(icon, |this, icon| {
-            this.icon(Icon::new(icon).size(px(15.)).text_color(text))
+            this.icon(label_icon(icon).size(px(15.)).text_color(text))
         })
         .label(label)
 }
@@ -696,7 +703,7 @@ pub fn chip(
         .font_medium()
         .text_color(color)
         .when(selected, |this| this.bg(SELECTED.bg(cx)))
-        .icon(Icon::new(icon).size(px(15.)).text_color(color))
+        .icon(label_icon(icon).size(px(15.)).text_color(color))
         .label(label)
 }
 
@@ -728,7 +735,7 @@ pub fn main_button(
         .text_size(px(14.))
         .font_medium()
         .text_color(text)
-        .icon(Icon::new(icon).size(px(16.)).text_color(text))
+        .icon(label_icon(icon).size(px(16.)).text_color(text))
         .label(label)
 }
 
